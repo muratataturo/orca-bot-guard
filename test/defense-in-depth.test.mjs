@@ -7,7 +7,16 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { evaluateArgv, evaluateCommand, tokenizeCommand } from '../src/core/command-guard.mjs'
 import { checkSensitivePath, isBotMemoryPath, luhnValid, myNumberValid, scanSecretsAndPII } from '../src/core/detector.mjs'
-import { listOrcaBots, provisionBotFolder, resolveBotContext, syncHostEnvironment } from '../src/core/provisioner.mjs'
+import {
+  downloadReleaseBinaryIfMissing,
+  ensureNativeBinary,
+  getNativeBinaryPath,
+  listOrcaBots,
+  provisionBotFolder,
+  resolveBotContext,
+  syncHostEnvironment,
+  validateHttpsDownloadUrl
+} from '../src/core/provisioner.mjs'
 import { appendAudit, clearAllLockdowns, saveConfig, verifyAuditFile } from '../src/core/state-audit.mjs'
 import { extractFinalAssistantMessage } from '../src/core/transcript.mjs'
 
@@ -473,6 +482,88 @@ test('PreInvocation allows clean prompt with Turn-1 policy injection and blocks 
     })
     assert.equal(ccBlocked.decision, 'block')
   } finally {
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('validateHttpsDownloadUrl enforces HTTPS and GitHub release hosts', () => {
+  assert.equal(
+    validateHttpsDownloadUrl('https://github.com/muratataturo/orca-bot-guard/releases/download/native-v0.4.0/a.tar.gz'),
+    'https://github.com/muratataturo/orca-bot-guard/releases/download/native-v0.4.0/a.tar.gz'
+  )
+  assert.equal(
+    validateHttpsDownloadUrl(
+      'https://release-assets.githubusercontent.com/some/path/a.tar.gz',
+      'https://github.com/muratataturo/orca-bot-guard/releases/download/native-v0.4.0/a.tar.gz'
+    ),
+    'https://release-assets.githubusercontent.com/some/path/a.tar.gz'
+  )
+  assert.throws(() => validateHttpsDownloadUrl('http://github.com/a/b'), /non-HTTPS/)
+  assert.throws(
+    () => validateHttpsDownloadUrl('http://release-assets.githubusercontent.com/a', 'https://github.com/a/b'),
+    /non-HTTPS/
+  )
+  assert.throws(() => validateHttpsDownloadUrl('https://evil.example/a.tar.gz'), /untrusted download host/)
+  assert.throws(
+    () => validateHttpsDownloadUrl('https://evil.example/a.tar.gz', 'https://github.com/a/b'),
+    /untrusted download host/
+  )
+})
+
+test('downloadReleaseBinaryIfMissing fails closed on unpinned or mismatched SHA-256', async () => {
+  const home = makeTempHome()
+  const triple = process.platform === 'darwin'
+    ? (process.arch === 'arm64' ? 'aarch64-apple-darwin' : 'x86_64-apple-darwin')
+    : (process.arch === 'arm64' ? 'aarch64-unknown-linux-gnu' : 'x86_64-unknown-linux-gnu')
+  try {
+    let fetchCalled = false
+    const unpinned = await downloadReleaseBinaryIfMissing({
+      homeDir: home,
+      sha256Map: {},
+      fetchFn: async () => {
+        fetchCalled = true
+        return Buffer.from('should-never-fetch')
+      }
+    })
+    assert.equal(unpinned.ok, false)
+    assert.equal(unpinned.reason, 'unpinned-checksum')
+    assert.equal(fetchCalled, false)
+    assert.equal(fs.existsSync(getNativeBinaryPath(home)), false)
+
+    const mismatch = await downloadReleaseBinaryIfMissing({
+      homeDir: home,
+      sha256Map: { [triple]: 'a'.repeat(64) },
+      fetchFn: async () => Buffer.from('tampered-bytes')
+    })
+    assert.equal(mismatch.ok, false)
+    assert.equal(mismatch.reason, 'checksum-mismatch')
+    assert.equal(fs.existsSync(getNativeBinaryPath(home)), false)
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('ensureNativeBinary ignores untrusted /tmp cargo-target path', () => {
+  const home = makeTempHome()
+  const prevEnv = process.env.ORCA_BOT_GUARD_NATIVE_BIN
+  delete process.env.ORCA_BOT_GUARD_NATIVE_BIN
+  const fakeTmpDir = path.join(os.tmpdir(), 'orca-bot-guard-cargo-target', 'release')
+  const fakeTmpBin = path.join(fakeTmpDir, 'orca-bot-guard')
+  const createdTmpBin = !fs.existsSync(fakeTmpBin)
+  try {
+    if (createdTmpBin) {
+      fs.mkdirSync(fakeTmpDir, { recursive: true })
+      fs.writeFileSync(fakeTmpBin, '#!/bin/sh\necho "orca-bot-guard 0.4.0"\n', { mode: 0o755 })
+    }
+    const res = ensureNativeBinary({ homeDir: home })
+    assert.equal(res.engine, 'js-fallback')
+    assert.equal(res.nativeBinaryPath, null)
+    assert.equal(fs.existsSync(getNativeBinaryPath(home)), false)
+  } finally {
+    if (prevEnv !== undefined) process.env.ORCA_BOT_GUARD_NATIVE_BIN = prevEnv
+    if (createdTmpBin) {
+      try { fs.rmSync(path.join(os.tmpdir(), 'orca-bot-guard-cargo-target'), { recursive: true, force: true }) } catch {}
+    }
     fs.rmSync(home, { recursive: true, force: true })
   }
 })

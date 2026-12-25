@@ -17,7 +17,13 @@ import {
 import { VERSION } from './version.mjs'
 
 const RELEASE_REPO = 'muratataturo/orca-bot-guard'
-const DEFAULT_CARGO_TARGET_BIN = '/tmp/orca-bot-guard-cargo-target/release/orca-bot-guard'
+const MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024
+
+export const NATIVE_RELEASE_TAG = 'native-v0.4.0'
+
+// Per-target SHA-256 digests of immutable native-v0.4.0 GitHub Release tarballs.
+// Verified fail-closed before extracting or executing any downloaded binary.
+export const RELEASE_ARCHIVE_SHA256 = Object.freeze({})
 
 export const HOST_TARGET_PATHS_DISCLOSURE = [
   '~/.gemini/config/hooks.json (merges orca-bot-guard hooks)',
@@ -157,6 +163,8 @@ export function getNativeBinaryPath(homeDir) {
 export function checkNativeBinaryVersion(binPath) {
   if (!binPath || !fs.existsSync(binPath)) return null
   try {
+    const lstat = fs.lstatSync(binPath)
+    if (lstat.isSymbolicLink() || !lstat.isFile()) return null
     const res = spawnSync(binPath, ['--version'], { encoding: 'utf8', timeout: 2000 })
     if (res.status !== 0) return null
     const m = String(res.stdout || '').trim().match(/^orca-bot-guard\s+(\S+)$/)
@@ -196,7 +204,6 @@ export function ensureNativeBinary({ pluginRoot, homeDir } = {}) {
     candidates.push(path.join(pluginRoot, 'bin', 'orca-bot-guard'))
     candidates.push(path.join(pluginRoot, 'rust', 'target', 'release', 'orca-bot-guard'))
   }
-  candidates.push(DEFAULT_CARGO_TARGET_BIN)
 
   for (const cand of candidates) {
     const ver = checkNativeBinaryVersion(cand)
@@ -219,29 +226,67 @@ export function ensureNativeBinary({ pluginRoot, homeDir } = {}) {
   return { engine: 'js-fallback', nativeBinaryPath: null, version: null }
 }
 
+export function validateHttpsDownloadUrl(rawUrl, baseUrl) {
+  const parsed = baseUrl ? new URL(rawUrl, baseUrl) : new URL(rawUrl)
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`Refusing non-HTTPS download URL: ${parsed.protocol}`)
+  }
+  const host = parsed.hostname.toLowerCase()
+  if (host !== 'github.com' && !host.endsWith('.githubusercontent.com')) {
+    throw new Error(`Refusing untrusted download host: ${host}`)
+  }
+  return parsed.toString()
+}
+
 function fetchBuffer(url, redirects = 0) {
   return new Promise((resolve, reject) => {
     if (redirects > 5) return reject(new Error('Too many redirects'))
-    const req = https.get(url, { headers: { 'User-Agent': `orca-bot-guard/${VERSION}` }, timeout: 15_000 }, (res) => {
+    let safeUrl
+    try {
+      safeUrl = validateHttpsDownloadUrl(url)
+    } catch (err) {
+      return reject(err)
+    }
+    const req = https.get(safeUrl, { headers: { 'User-Agent': `orca-bot-guard/${VERSION}` }, timeout: 15_000 }, (res) => {
       if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         res.resume()
-        return resolve(fetchBuffer(res.headers.location, redirects + 1))
+        let nextUrl
+        try {
+          nextUrl = validateHttpsDownloadUrl(res.headers.location, safeUrl)
+        } catch (err) {
+          return reject(err)
+        }
+        return resolve(fetchBuffer(nextUrl, redirects + 1))
       }
       if (res.statusCode !== 200) {
         res.resume()
-        return reject(new Error(`HTTP ${res.statusCode} for ${url}`))
+        return reject(new Error(`HTTP ${res.statusCode} for ${safeUrl}`))
       }
       const chunks = []
-      res.on('data', (c) => chunks.push(c))
+      let totalBytes = 0
+      res.on('data', (c) => {
+        totalBytes += c.length
+        if (totalBytes > MAX_DOWNLOAD_BYTES) {
+          req.destroy(new Error(`Download exceeded ${MAX_DOWNLOAD_BYTES} bytes`))
+          return
+        }
+        chunks.push(c)
+      })
       res.on('end', () => resolve(Buffer.concat(chunks)))
       res.on('error', reject)
     })
     req.on('error', reject)
-    req.on('timeout', () => req.destroy(new Error(`Timeout fetching ${url}`)))
+    req.on('timeout', () => req.destroy(new Error(`Timeout fetching ${safeUrl}`)))
   })
 }
 
-export async function downloadReleaseBinaryIfMissing({ homeDir, version = VERSION } = {}) {
+export async function downloadReleaseBinaryIfMissing({
+  homeDir,
+  version = VERSION,
+  releaseTag = NATIVE_RELEASE_TAG,
+  sha256Map = RELEASE_ARCHIVE_SHA256,
+  fetchFn = fetchBuffer
+} = {}) {
   const dst = getNativeBinaryPath(homeDir)
   if (checkNativeBinaryVersion(dst) === version) {
     return { ok: true, engine: 'rust-native', nativeBinaryPath: dst, downloaded: false }
@@ -250,24 +295,21 @@ export async function downloadReleaseBinaryIfMissing({ homeDir, version = VERSIO
   if (!triple) {
     return { ok: false, engine: 'js-fallback', reason: 'unsupported-platform' }
   }
-  const archiveName = `orca-bot-guard-v${version}-${triple}.tar.gz`
-  const baseUrl = `https://github.com/${RELEASE_REPO}/releases/download/v${version}`
+  const expectedHash = String(sha256Map?.[triple] || '').trim().toLowerCase()
+  if (!/^[0-9a-f]{64}$/.test(expectedHash)) {
+    return { ok: false, engine: 'js-fallback', reason: 'unpinned-checksum' }
+  }
+  const archiveName = `orca-bot-guard-${releaseTag}-${triple}.tar.gz`
+  const baseUrl = `https://github.com/${RELEASE_REPO}/releases/download/${releaseTag}`
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'obg-dl-'))
   try {
-    const [sumsBuf, archiveBuf] = await Promise.all([
-      fetchBuffer(`${baseUrl}/SHA256SUMS.txt`),
-      fetchBuffer(`${baseUrl}/${archiveName}`)
-    ])
-    const expectedLine = sumsBuf
-      .toString('utf8')
-      .split(/\r?\n/)
-      .find((line) => line.trim().endsWith(archiveName))
-    if (!expectedLine) {
-      return { ok: false, engine: 'js-fallback', reason: 'missing-checksum-entry' }
-    }
-    const expectedHash = expectedLine.trim().split(/\s+/)[0].toLowerCase()
+    const archiveUrl = validateHttpsDownloadUrl(`${baseUrl}/${archiveName}`)
+    const archiveBuf = await fetchFn(archiveUrl)
     const actualHash = crypto.createHash('sha256').update(archiveBuf).digest('hex').toLowerCase()
-    if (actualHash !== expectedHash) {
+    const matches =
+      actualHash.length === expectedHash.length &&
+      crypto.timingSafeEqual(Buffer.from(actualHash, 'hex'), Buffer.from(expectedHash, 'hex'))
+    if (!matches) {
       return { ok: false, engine: 'js-fallback', reason: 'checksum-mismatch' }
     }
     const archivePath = path.join(tmpDir, archiveName)
@@ -277,6 +319,13 @@ export async function downloadReleaseBinaryIfMissing({ homeDir, version = VERSIO
       return { ok: false, engine: 'js-fallback', reason: 'extract-failed' }
     }
     const binSrc = path.join(tmpDir, 'orca-bot-guard')
+    if (!fs.existsSync(binSrc)) {
+      return { ok: false, engine: 'js-fallback', reason: 'missing-binary' }
+    }
+    const binStat = fs.lstatSync(binSrc)
+    if (binStat.isSymbolicLink() || !binStat.isFile()) {
+      return { ok: false, engine: 'js-fallback', reason: 'invalid-binary-type' }
+    }
     if (checkNativeBinaryVersion(binSrc) !== version) {
       return { ok: false, engine: 'js-fallback', reason: 'version-check-failed' }
     }

@@ -1,6 +1,6 @@
 {
   "name": "orca-bot-guard",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Multi-layer DLP & PII defense-in-depth extension for all current and future Orca bots (native Rust engine).",
   "type": "module",
   "license": "MIT",

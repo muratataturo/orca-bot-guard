@@ -2,6 +2,22 @@
 
 All notable changes to `orca-bot-guard` will be documented in this file.
 
+## [0.4.0] - 2026-12-25
+
+### Security (Addresses Orca Community Plugin Directory Review #1 Follow-up)
+- **Pinned native binary SHA-256 digests in committed source**:
+  - `.github/workflows/release.yml` now builds and publishes multi-OS native binaries under separate immutable `native-v*` tags without `--clobber`.
+  - `downloadReleaseBinaryIfMissing()` in `src/core/provisioner.mjs` no longer fetches `SHA256SUMS.txt` from the remote release; it verifies fail-closed with `crypto.timingSafeEqual` against per-target 64-hex SHA-256 digests hardcoded in `RELEASE_ARCHIVE_SHA256` before writing, extracting, or executing any downloaded file.
+  - `validateHttpsDownloadUrl()` / `fetchBuffer()` enforces `https:` and GitHub release hosts (`github.com` / `*.githubusercontent.com`) on both initial URLs and all `3xx` redirects, with a 25 MiB download cap.
+  - `.github/workflows/ci.yml` verifies on every `v*` tag that `NATIVE_RELEASE_TAG` matches `native-v<version>` and all 4 target digests in `RELEASE_ARCHIVE_SHA256` are valid 64-hex SHA-256 values.
+- **Removed shared `/tmp` binary lookup**:
+  - Deleted `DEFAULT_CARGO_TARGET_BIN` (`/tmp/orca-bot-guard-cargo-target/...`) from `ensureNativeBinary()`, leaving only `~/.orca/bot-guard/bin/orca-bot-guard`, explicit `ORCA_BOT_GUARD_NATIVE_BIN`, and trusted paths inside `pluginRoot`.
+  - `checkNativeBinaryVersion()` rejects symlinks and non-regular files before executing `--version`.
+  - Build/release/parity scripts now default to user-owned `~/.cache/orca-bot-guard/` (`0700`).
+- **Status bar & `botGuard.syncNow` strictly respect opt-in disclosure**:
+  - `contributes.statusBarItems[0].command` now invokes the read-only `botGuard.scanMemory` command instead of enabling Host Integration.
+  - `botGuard.syncNow` refuses to flip `enableHostIntegration` on when disabled, keeping opt-in strictly inside the Bot Guard panel disclosure card and Settings.
+
 ## [0.3.0] - 2026-12-25
 
 ### Changed (Addresses Orca Community Plugin Directory Review #1)

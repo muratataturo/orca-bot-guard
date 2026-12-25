@@ -10,7 +10,7 @@ const disclosure = [
 ]
 
 const baseSummary = {
-  version: '0.3.0',
+  version: '0.4.0',
   engine: 'rust-native' as const,
   nativeBinaryPath: '/tmp/.orca/bot-guard/bin/orca-bot-guard',
   hostIntegrationInstalled: true,

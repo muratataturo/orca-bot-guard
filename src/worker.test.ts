@@ -56,6 +56,7 @@ function assert(cond: unknown, msg: string): void {
 }
 
 afterEach(() => {
+  delete process.env.ORCA_BOT_GUARD_HOME
   while (tempDirs.length > 0) {
     const d = tempDirs.pop()
     if (d) {
@@ -223,7 +224,35 @@ describe('orca-bot-guard worker', () => {
     }
   })
 
-  test('explicit opt-in provisions host files and full uninstall cleanly reverts without touching user entries', async () => {
+  test('status bar scanMemory and syncNow never bypass opt-in disclosure when disabled', async () => {
+    const home = makeTempHome()
+    process.env.ORCA_BOT_GUARD_HOME = home
+    const host = mockHost({
+      capabilities: ['workspace:read', 'notifications:show', 'storage:own', 'settings:own'],
+      settings: { enableHostIntegration: false, enableNativeBinaryDownload: false }
+    })
+    const w = await mountWorker(worker, {
+      host,
+      commands: ALL_COMMANDS,
+      hooks: ALL_HOOKS
+    })
+    try {
+      // Status bar command MUST remain read-only
+      const scanRes = await w.command('botGuard.scanMemory')
+      assert(typeof scanRes === 'string' && scanRes.includes('sidebar panel'), `unexpected scanMemory output: ${String(scanRes)}`)
+      // botGuard.syncNow MUST refuse to flip host integration on when disabled
+      const syncRes = await w.command('botGuard.syncNow')
+      assert(typeof syncRes === 'string' && syncRes.includes('currently disabled'), `unexpected syncNow output: ${String(syncRes)}`)
+      assert(!fs.existsSync(path.join(home, '.orca', 'bot-guard')), 'must not create ~/.orca/bot-guard')
+      assert(!fs.existsSync(path.join(home, '.orca', 'bots', 'alpha-bot', 'GEMINI.md')), 'must not write GEMINI.md')
+      const agHooks = fs.readFileSync(path.join(home, '.gemini', 'config', 'hooks.json'), 'utf8')
+      assert(!agHooks.includes('orca-bot-guard'), 'must not touch ~/.gemini/config/hooks.json')
+    } finally {
+      await w.deactivate()
+    }
+  })
+
+  test('explicit opt-in via panel disclosure provisions host files, syncNow re-syncs, and full uninstall reverts cleanly', async () => {
     const home = makeTempHome()
     process.env.ORCA_BOT_GUARD_HOME = home
     const host = mockHost({
@@ -236,11 +265,15 @@ describe('orca-bot-guard worker', () => {
       hooks: ALL_HOOKS
     })
     try {
-      // Explicit opt-in via command palette
-      const syncRes = await w.command('botGuard.syncNow')
-      assert(typeof syncRes === 'string' && syncRes.includes('1 bot(s)'), `unexpected sync output: ${String(syncRes)}`)
+      // Explicit opt-in via panel disclosure card handler
+      const enabled = await w.request('guard.enableHostIntegration')
+      assert(enabled.bots.length === 1 && enabled.hostIntegrationInstalled === true, 'expected host integration enabled')
       assert(fs.existsSync(path.join(home, '.orca', 'bots', 'alpha-bot', 'GEMINI.md')), 'expected GEMINI.md provisioned')
       assert(fs.existsSync(path.join(home, '.orca', 'bot-guard', 'shims', 'orca')), 'expected orca shim')
+
+      // Re-sync via command palette succeeds once already opted in
+      const syncRes = await w.command('botGuard.syncNow')
+      assert(typeof syncRes === 'string' && syncRes.includes('1 bot(s)'), `unexpected sync output: ${String(syncRes)}`)
 
       // Live scanner RPC works
       const fakeGh = 'gh' + 'p_' + 'Z'.repeat(36)

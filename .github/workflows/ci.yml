@@ -32,8 +32,9 @@ jobs:
         run: node --test test/defense-in-depth.test.mjs
       - name: Validate manifest and version lockstep
         run: |
-          node -e "
-            const fs = require('node:fs');
+          node --input-type=module -e "
+            import fs from 'node:fs';
+            import { NATIVE_RELEASE_TAG, RELEASE_ARCHIVE_SHA256 } from './src/core/provisioner.mjs';
             const m = JSON.parse(fs.readFileSync('orca-plugin.json', 'utf8'));
             const p = JSON.parse(fs.readFileSync('package.json', 'utf8'));
             const c = fs.readFileSync('rust/Cargo.toml', 'utf8').match(/^version\s*=\s*\"([^\"]+)\"/m)?.[1];
@@ -41,5 +42,25 @@ jobs:
             if (m.id.startsWith('orca-')) throw new Error('id must not start with orca-');
             if (m.version !== p.version || m.version !== c) throw new Error('version mismatch: ' + [m.version, p.version, c]);
             if (!fs.existsSync(m.icon)) throw new Error('missing icon');
+            const ref = process.env.GITHUB_REF || '';
+            if (ref.startsWith('refs/tags/v')) {
+              const expectedTag = 'native-v' + m.version;
+              if (NATIVE_RELEASE_TAG !== expectedTag) {
+                throw new Error('NATIVE_RELEASE_TAG mismatch: ' + NATIVE_RELEASE_TAG + ' != ' + expectedTag);
+              }
+              const targets = [
+                'aarch64-apple-darwin',
+                'x86_64-apple-darwin',
+                'x86_64-unknown-linux-gnu',
+                'aarch64-unknown-linux-gnu'
+              ];
+              for (const t of targets) {
+                const h = RELEASE_ARCHIVE_SHA256[t];
+                if (typeof h !== 'string' || !/^[0-9a-f]{64}$/.test(h)) {
+                  throw new Error('Missing or invalid pinned SHA-256 for target ' + t);
+                }
+              }
+              console.log('Pinned native SHA-256 digests OK:', NATIVE_RELEASE_TAG);
+            }
             console.log('Manifest & Cargo lockstep OK:', m.id, 'v' + m.version);
           "

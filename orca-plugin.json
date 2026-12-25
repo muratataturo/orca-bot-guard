@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "bot-guard",
   "name": "Bot Guard — DLP & PII Defense",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Multi-layer confidential data (DLP) and personal information (PII) defense-in-depth for all current and future Orca bots (native Rust engine).",
   "author": {
     "name": "muratataturo",
@@ -40,14 +40,14 @@
         "text": "Bot Guard",
         "icon": "check",
         "tone": "success",
-        "tooltip": "Orca Bot Guard: DLP & PII protection active",
-        "command": "botGuard.syncNow"
+        "tooltip": "Orca Bot Guard: DLP & PII protection status (click for read-only audit)",
+        "command": "botGuard.scanMemory"
       }
     ],
     "commands": [
       {
         "id": "botGuard.syncNow",
-        "title": "Bot Guard: Enable & Sync Host Integration (Opt-In)"
+        "title": "Bot Guard: Re-sync Host Integration"
       },
       {
         "id": "botGuard.uninstallHostIntegration",
@@ -95,7 +95,7 @@
       {
         "key": "enableNativeBinaryDownload",
         "title": "Allow Native Rust Binary Download (Opt-In)",
-        "description": "When Host Integration is enabled, download the SHA-256-verified native Rust binary from GitHub Releases if not already present locally.",
+        "description": "When Host Integration is enabled, download the native Rust binary from GitHub Releases (verified fail-closed against per-target SHA-256 digests pinned in committed source).",
         "type": "boolean",
         "default": false
       },

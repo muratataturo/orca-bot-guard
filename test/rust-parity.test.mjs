@@ -9,10 +9,11 @@ import { listOrcaBots, syncHostEnvironment } from '../src/core/provisioner.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, '..')
+const USER_CACHE_BIN = path.join(os.homedir(), '.cache', 'orca-bot-guard', 'cargo-target', 'release', 'orca-bot-guard')
 const RUST_BIN =
   process.env.ORCA_BOT_GUARD_NATIVE_BIN ||
-  (fs.existsSync('/tmp/orca-bot-guard-cargo-target/release/orca-bot-guard')
-    ? '/tmp/orca-bot-guard-cargo-target/release/orca-bot-guard'
+  (fs.existsSync(USER_CACHE_BIN)
+    ? USER_CACHE_BIN
     : path.join(REPO_ROOT, 'rust', 'target', 'release', 'orca-bot-guard'))
 
 const hasRustBin = fs.existsSync(RUST_BIN)
@@ -217,12 +218,19 @@ test('Rust hook enforces all 7 layers: symlink, deep file scan, Stop gate, lockd
     assert.equal(auditCheck.status, 0, auditCheck.stdout)
     assert.equal(JSON.parse(auditCheck.stdout).ok, true)
 
-    // syncHostEnvironment picks up rust-native engine
-    const summary = syncHostEnvironment({
-      pluginRoot: REPO_ROOT,
-      homeDir: home
-    })
-    assert.equal(summary.engine, 'rust-native')
+    // syncHostEnvironment picks up rust-native engine via explicit ORCA_BOT_GUARD_NATIVE_BIN
+    const prevBin = process.env.ORCA_BOT_GUARD_NATIVE_BIN
+    process.env.ORCA_BOT_GUARD_NATIVE_BIN = RUST_BIN
+    try {
+      const summary = syncHostEnvironment({
+        pluginRoot: REPO_ROOT,
+        homeDir: home
+      })
+      assert.equal(summary.engine, 'rust-native')
+    } finally {
+      if (prevBin === undefined) delete process.env.ORCA_BOT_GUARD_NATIVE_BIN
+      else process.env.ORCA_BOT_GUARD_NATIVE_BIN = prevBin
+    }
 
     // Rust CLI uninstall cleans up hooks, shims, runtime, and bot files
     const unRes = runRust(['uninstall'], { home })

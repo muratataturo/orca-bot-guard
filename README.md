@@ -39,10 +39,10 @@ Multi-layer DLP & PII defense-in-depth extension for **all current and future Or
 
 ```bash
 # 最新リリースタグからインストール（初回は承認フィンガープリントが返ります）
-orca plugin install muratataturo/orca-bot-guard@v0.3.0 --json
+orca plugin install muratataturo/orca-bot-guard@v0.4.0 --json
 
 # 表示された権限・公開元を確認した上で、返されたフィンガープリントで承認
-orca plugin install muratataturo/orca-bot-guard@v0.3.0 --approve <fingerprint> --json
+orca plugin install muratataturo/orca-bot-guard@v0.4.0 --approve <fingerprint> --json
 
 # アップデート（バージョン管理）
 orca plugin update muratataturo.bot-guard --json
@@ -59,7 +59,7 @@ orca plugin update muratataturo.bot-guard --json
 | Setting | Default | 説明 |
 | :--- | :--- | :--- |
 | `enableHostIntegration` | `false` | グローバルフック・CLI shim・`~/.orca/bots/*` への書込みを明示的に許可（OFF に戻すと自動撤去） |
-| `enableNativeBinaryDownload` | `false` | Host Integration 有効時、未導入なら GitHub Releases から SHA-256 検証付きで Rust バイナリを取得 |
+| `enableNativeBinaryDownload` | `false` | Host Integration 有効時、未導入なら GitHub Releases（`native-v*`）からソース内に固定された SHA-256 で厳密検証して Rust バイナリを取得 |
 | `mode` | `enforce` | `enforce`（遮断）/ `audit-only`（ログ記録のみ） |
 | `scope` | `bots-only` | `bots-only`（既存・新規のすべての Orca Bot）/ `all-workspaces`（通常ワークスペースにも適用） |
 | `piiStrictness` | `strict` | `strict`（文脈なしの 12 桁マイナンバー候補も検査）/ `standard`（ハイフンまたは近傍語必須） |
@@ -89,7 +89,7 @@ npm test                  # JS + Rust パリティ E2E テスト実行
 npm run validate          # orca plugin validate
 npm run plugin-test       # orca plugin test（Panel + Worker + Core + Rust）
 npm run check             # orca plugin check（全パネルシナリオ描画検証）
-node scripts/release.mjs 0.3.0 --tag  # バージョン同期更新（manifest/package/version/Cargo.toml）・全検証・タグ作成
+node scripts/release.mjs 0.4.0 --tag  # バージョン同期更新（manifest/package/version/Cargo.toml）・全検証・タグ作成
 ```
 
 ## License

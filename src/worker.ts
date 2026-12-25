@@ -579,10 +579,10 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   // Register palette commands
   orca.commands.register('botGuard.syncNow', async () => {
-    if (orca.grantedCapabilities.includes('settings:own')) {
-      try { await orca.settings.set('enableHostIntegration', true) } catch {}
+    if (!cachedConfig.hostIntegrationEnabled) {
+      return "Host Integration is currently disabled. Open the Bot Guard panel in the right sidebar to review the target file paths and opt in (or enable 'Enable Host Integration' in Settings)."
     }
-    const summary = runSync(orca, { hostIntegrationEnabled: true })
+    const summary = runSync(orca)
     if (cachedDownloadOptIn && summary.engine !== 'rust-native') {
       const dl = await downloadReleaseBinaryIfMissing({ homeDir })
       if (dl.ok && dl.downloaded) {
@@ -590,7 +590,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         runSync(orca)
       }
     }
-    return `Bot Guard host integration enabled: ${summary.bots.length} bot(s) protected, ${summary.stats.blocked} blocked.`
+    return `Bot Guard host integration synced: ${summary.bots.length} bot(s) protected, ${summary.stats.blocked} blocked.`
   })
   orca.commands.register('botGuard.uninstallHostIntegration', async () => {
     if (orca.grantedCapabilities.includes('settings:own')) {
@@ -602,9 +602,12 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.commands.register('botGuard.scanMemory', () => {
     const summary = buildEffectiveSummary(homeDir)
     broadcastState(orca, summary)
-    return summary.memoryFindings.length === 0
+    const base = summary.memoryFindings.length === 0
       ? `Memory audit clean across ${summary.bots.length} bot(s).`
       : `Memory audit found ${summary.memoryFindings.length} file(s) requiring attention.`
+    return summary.config.hostIntegrationEnabled
+      ? base
+      : `${base} (In-app hooks active — open the Bot Guard sidebar panel to review target paths and opt into Host Integration.)`
   })
   orca.commands.register('botGuard.clearLockdowns', () => {
     const { cleared } = clearAllLockdowns(homeDir)

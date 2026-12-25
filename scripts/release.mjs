@@ -1,11 +1,13 @@
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(__dirname, '..')
-const CARGO_TARGET_DIR = process.env.CARGO_TARGET_DIR || '/tmp/orca-bot-guard-cargo-target'
+const CARGO_TARGET_DIR = process.env.CARGO_TARGET_DIR || path.join(os.homedir(), '.cache', 'orca-bot-guard', 'cargo-target')
+fs.mkdirSync(CARGO_TARGET_DIR, { recursive: true, mode: 0o700 })
 
 const version = process.argv[2]
 if (!version || !/^\d+\.\d+\.\d+$/.test(version)) {

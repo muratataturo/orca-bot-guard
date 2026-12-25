@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { getNativeBinaryPath, getReleaseTargetTriple } from '../src/core/provisioner.mjs'
@@ -8,8 +9,10 @@ import { VERSION } from '../src/core/version.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(__dirname, '..')
-const TARGET_DIR = process.env.CARGO_TARGET_DIR || '/tmp/orca-bot-guard-cargo-target'
-const DIST_DIR = process.env.ORCA_BOT_GUARD_DIST_DIR || '/tmp/orca-bot-guard-dist'
+const CACHE_ROOT = path.join(os.homedir(), '.cache', 'orca-bot-guard')
+const TARGET_DIR = process.env.CARGO_TARGET_DIR || path.join(CACHE_ROOT, 'cargo-target')
+const DIST_DIR = process.env.ORCA_BOT_GUARD_DIST_DIR || path.join(CACHE_ROOT, 'dist')
+fs.mkdirSync(TARGET_DIR, { recursive: true, mode: 0o700 })
 
 const doPackage = process.argv.includes('--package')
 const doInstall = process.argv.includes('--install')
@@ -41,7 +44,7 @@ if (doInstall) {
 if (doPackage) {
   const triple = getReleaseTargetTriple()
   if (!triple) throw new Error(`Unsupported target triple for ${process.platform}/${process.arch}`)
-  fs.mkdirSync(DIST_DIR, { recursive: true })
+  fs.mkdirSync(DIST_DIR, { recursive: true, mode: 0o700 })
   const archiveName = `orca-bot-guard-v${VERSION}-${triple}.tar.gz`
   const archivePath = path.join(DIST_DIR, archiveName)
   execFileSync('tar', ['-czf', archivePath, '-C', path.dirname(builtBin), binName], { stdio: 'inherit' })

@@ -207,8 +207,8 @@ export default function BotGuardPanel() {
                 memAlerts.length > 0
                   ? `${memAlerts.length} memory alert(s) found`
                   : hostEnabled
-                    ? `7-Layer DLP & PII Defense Active (v${summary?.version ?? '0.3.0'})`
-                    : `In-App Hooks Active (v${summary?.version ?? '0.3.0'}) — Host Integration Off`
+                    ? `7-Layer DLP & PII Defense Active (v${summary?.version ?? '0.4.0'})`
+                    : `In-App Hooks Active (v${summary?.version ?? '0.4.0'}) — Host Integration Off`
               }
             >
               <Text size="xs">
