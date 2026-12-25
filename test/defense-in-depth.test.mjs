@@ -8,6 +8,8 @@ import { fileURLToPath } from 'node:url'
 import { evaluateArgv, evaluateCommand, tokenizeCommand } from '../src/core/command-guard.mjs'
 import { checkSensitivePath, isBotMemoryPath, luhnValid, myNumberValid, scanSecretsAndPII } from '../src/core/detector.mjs'
 import {
+  NATIVE_RELEASE_TAG,
+  RELEASE_ARCHIVE_SHA256,
   downloadReleaseBinaryIfMissing,
   ensureNativeBinary,
   getNativeBinaryPath,
@@ -17,6 +19,7 @@ import {
   syncHostEnvironment,
   validateHttpsDownloadUrl
 } from '../src/core/provisioner.mjs'
+import { VERSION } from '../src/core/version.mjs'
 import { appendAudit, clearAllLockdowns, saveConfig, verifyAuditFile } from '../src/core/state-audit.mjs'
 import { extractFinalAssistantMessage } from '../src/core/transcript.mjs'
 
@@ -483,6 +486,19 @@ test('PreInvocation allows clean prompt with Turn-1 policy injection and blocks 
     assert.equal(ccBlocked.decision, 'block')
   } finally {
     fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('RELEASE_ARCHIVE_SHA256 pins valid 64-hex digests for all 4 supported targets', () => {
+  assert.equal(NATIVE_RELEASE_TAG, `native-v${VERSION}`)
+  const targets = [
+    'aarch64-apple-darwin',
+    'x86_64-apple-darwin',
+    'x86_64-unknown-linux-gnu',
+    'aarch64-unknown-linux-gnu'
+  ]
+  for (const t of targets) {
+    assert.match(String(RELEASE_ARCHIVE_SHA256[t] || ''), /^[0-9a-f]{64}$/, `missing/invalid digest for ${t}`)
   }
 })
 
