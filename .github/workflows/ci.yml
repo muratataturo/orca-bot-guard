@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run defense-in-depth unit & E2E tests
+        run: node --test test/defense-in-depth.test.mjs
+      - name: Validate manifest JSON
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const m = JSON.parse(fs.readFileSync('orca-plugin.json', 'utf8'));
+            const p = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+            if (m.manifestVersion !== 2) throw new Error('manifestVersion must be 2');
+            if (m.id.startsWith('orca-')) throw new Error('id must not start with orca-');
+            if (m.version !== p.version) throw new Error('version mismatch between orca-plugin.json and package.json');
+            if (!fs.existsSync(m.icon)) throw new Error('missing icon');
+            console.log('Manifest OK:', m.id, 'v' + m.version);
+          "

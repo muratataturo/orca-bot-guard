@@ -1,0 +1,78 @@
+# Orca Bot Guard (`muratataturo.bot-guard`)
+
+**すべての既存・新規 Orca Bots に機密情報（シークレット・鍵・トークン）と個人情報（PII）の漏えいを防ぐ 7 層多層防御を導入する Orca Extension です。**
+
+Multi-layer DLP & PII defense-in-depth extension for **all current and future Orca bots** (`~/.orca/bots/*`). Zero npm dependencies.
+
+---
+
+## 7 層多層防御アーキテクチャ / 7-Layer Defense-in-Depth
+
+| Layer | 保護対象 | 仕組み |
+| :--- | :--- | :--- |
+| **L1. 入力プロンプト防火壁** | `SessionStart`, `PreInvocation`, `UserPromptSubmit`, `agent.prompt.before` | 日英プロンプトインジェクション、不可視 Unicode タグ（`U+E0000..U+E007F`）、BiDi 制御文字（`U+202A..U+202E`）を遮断。毎ターン初回に DLP/PII 保護ポリシーを注入。 |
+| **L2. 機密ファイル・シンボリックリンク遮断** | `PreToolUse`（file/shell）+ Claude `permissions.deny` | `realpath` 解決でシンボリックリンク回避を無効化し、`.env` / `*.pem` / `*.key` / `~/.ssh` / `~/.aws` / `~/.config/gcloud` / Keychain / OAuth token / `orca-e2ee-keypair.json` などの読込を拒否（`.env.example` 等は許可）。 |
+| **L3. 外部送信コマンド & 参照ファイル深部検査** | `PreToolUse` + CLI shim（`orca` / `gh` / `curl`） | `orca bot reply`, `orca slack`, `orca gmail`, `orca docs/sheets/drive/calendar`, `orca linear/jira`, `gh`, `curl`, `wget`, `nc` 等の引数・stdin に加え、`--text-file` / `--body-file` / `--file` / `--card-file` / `-d @file` の参照ファイル中身（最大 4 MiB）まで走査して遮断。 |
+| **L4. 最終回答（Stop）ゲート** | Antigravity / Claude Code / Codex `Stop` hook | Orca が自動投稿する最終メッセージ（`last_assistant_message` および Antigravity `transcript_full.jsonl`）にシークレット・PII が含まれる場合は停止をブロックし、マスク再出力または `NO_REPLY` を強制。 |
+| **L5. Bot メモリ・エディタ保存ゲート** | `MEMORY.md`, `memory/*.md`, `SOUL.md`, `editor.save.before` | Bot の永続メモリにシークレット・PII を保存する操作を拒否。パネルから既存メモリの健全性監査も可能。 |
+| **L6. セッション自動ロックダウン & Fail-Closed** | `orca-plugin.json` 全フック `onError: "deny"` | 同一セッション内で拒否がしきい値（デフォルト 2 回）に達すると以降の外部送信をロックダウン。Orca 側フックは例外・タイムアウト時に Fail-Closed で拒否。 |
+| **L7. 既存・新規すべての Orca Bot への自動適用** | Worker 監視 + グローバルフック + CLI shim | (1) 常駐 Worker が `~/.orca/bots/` を監視して新規 Bot 作成時に自動プロビジョニング、(2) グローバルフック（Antigravity / Claude Code / Codex / Orca Codex Runtime）が初回ターン 0ms で保護＆遅延プロビジョニング、(3) `agent.launch.before` がローカル端末へガード付き shim を注入。 |
+
+> **Orca 管理ファイルへの配慮**: `AGENTS.md` / `CLAUDE.md` / `bot.json` / `SOUL.md` / `MEMORY.md` は一切上書きしません。既存フック（`orca-status` 等）も非破壊マージで保持し、初回編集時に `.bak-orca-bot-guard` を自動作成します。
+
+---
+
+## インストール / Install as an Orca Extension
+
+```bash
+# 最新リリースタグからインストール（初回は承認フィンガープリントが返ります）
+orca plugin install muratataturo/orca-bot-guard@v0.1.0 --json
+
+# 表示された権限・公開元を確認した上で、返されたフィンガープリントで承認
+orca plugin install muratataturo/orca-bot-guard@v0.1.0 --approve <fingerprint> --json
+
+# アップデート（バージョン管理）
+orca plugin update muratataturo.bot-guard --json
+```
+
+> **Plugin ID について**: Orca の予約ルール（`orca-*` は公式カタログ専用）に従い、マニフェスト上の `id` は `bot-guard`、インストール ID は `muratataturo.bot-guard` になります。
+
+---
+
+## 設定（Settings → Plugins → Bot Guard）
+
+| Setting | Default | 説明 |
+| :--- | :--- | :--- |
+| `mode` | `enforce` | `enforce`（遮断）/ `audit-only`（ログ記録のみ） |
+| `scope` | `bots-only` | `bots-only`（既存・新規のすべての Orca Bot）/ `all-workspaces`（通常ワークスペースにも適用） |
+| `piiStrictness` | `strict` | `strict`（文脈なしの 12 桁マイナンバー候補も検査）/ `standard`（ハイフンまたは近傍語必須） |
+| `allowedEmailDomains` | `example.com,example.org,users.noreply.github.com` | 誤検知防止用の許可メールドメイン |
+| `autoLockdownThreshold` | `2` | 同一セッション内で拒否がこの回数に達すると外部送信をロックダウン |
+
+---
+
+## CLI コマンド
+
+```bash
+node ~/.orca/bot-guard/bin/orca-bot-guard.mjs status          # 保護中 Bot・フック状態・集計を表示
+node ~/.orca/bot-guard/bin/orca-bot-guard.mjs sync            # グローバルフック・shim・全 Bot を再同期
+node ~/.orca/bot-guard/bin/orca-bot-guard.mjs audit-verify    # 監査ログに生機密/PII が 0 件か検証
+node ~/.orca/bot-guard/bin/orca-bot-guard.mjs reset-lockdowns # セッションロックダウンを解除
+node ~/.orca/bot-guard/bin/orca-bot-guard.mjs uninstall-hooks # グローバルフックから安全に削除
+```
+
+---
+
+## バージョン管理・開発・テスト / Versioning & Development
+
+```bash
+npm test                  # 15 コア & E2E テスト実行
+npm run validate          # orca plugin validate
+npm run plugin-test       # orca plugin test（Panel + Worker + Core）
+npm run check             # orca plugin check（全パネルシナリオ描画検証）
+node scripts/release.mjs 0.2.0 --tag  # バージョン同期更新・全検証・タグ作成
+```
+
+## License
+
+MIT

@@ -1,0 +1,6 @@
+.orca/
+node_modules/
+.DS_Store
+*.tgz
+.sandbox-tmp/
+*.bak-orca-bot-guard

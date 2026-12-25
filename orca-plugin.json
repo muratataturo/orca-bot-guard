@@ -1,0 +1,148 @@
+{
+  "manifestVersion": 2,
+  "id": "bot-guard",
+  "name": "Bot Guard — DLP & PII Defense",
+  "version": "0.1.0",
+  "description": "Multi-layer confidential data (DLP) and personal information (PII) defense-in-depth for all current and future Orca bots.",
+  "author": {
+    "name": "muratataturo",
+    "url": "https://github.com/muratataturo"
+  },
+  "repository": "https://github.com/muratataturo/orca-bot-guard",
+  "homepage": "https://github.com/muratataturo/orca-bot-guard",
+  "license": "MIT",
+  "icon": "icon.png",
+  "engines": {
+    "orca": ">=1.4.274"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "notifications:show" },
+    { "kind": "storage:own" },
+    { "kind": "settings:own" }
+  ],
+  "contributes": {
+    "panels": [
+      {
+        "id": "dashboard",
+        "title": "Bot Guard",
+        "icon": "bot",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "bot-guard-status",
+        "text": "Bot Guard",
+        "icon": "check",
+        "tone": "success",
+        "tooltip": "Orca Bot Guard: DLP & PII protection active",
+        "command": "botGuard.syncNow"
+      }
+    ],
+    "commands": [
+      {
+        "id": "botGuard.syncNow",
+        "title": "Bot Guard: Sync & Provision All Orca Bots"
+      },
+      {
+        "id": "botGuard.scanMemory",
+        "title": "Bot Guard: Audit All Bot Memory Files"
+      },
+      {
+        "id": "botGuard.clearLockdowns",
+        "title": "Bot Guard: Reset Session Lockdowns"
+      }
+    ],
+    "hooks": [
+      {
+        "event": "terminal.send",
+        "onError": "deny"
+      },
+      {
+        "event": "agent.launch.before",
+        "onError": "deny"
+      },
+      {
+        "event": "agent.prompt.before",
+        "onError": "deny"
+      },
+      {
+        "event": "agent.tool.before",
+        "onError": "deny"
+      },
+      {
+        "event": "editor.save.before",
+        "onError": "deny"
+      }
+    ],
+    "settings": [
+      {
+        "key": "mode",
+        "title": "Protection mode",
+        "description": "enforce blocks sensitive reads/egress/final responses; audit-only records would-block findings without stopping execution.",
+        "type": "string",
+        "default": "enforce",
+        "enum": [
+          "enforce",
+          "audit-only"
+        ],
+        "enumLabels": [
+          "Enforce (Block leaks)",
+          "Audit only (Log without blocking)"
+        ]
+      },
+      {
+        "key": "scope",
+        "title": "Hook enforcement scope",
+        "description": "bots-only protects all existing and future Orca bots; all-workspaces also applies global hook guards to regular coding workspaces.",
+        "type": "string",
+        "default": "bots-only",
+        "enum": [
+          "bots-only",
+          "all-workspaces"
+        ],
+        "enumLabels": [
+          "All Orca bots (existing & future)",
+          "All workspaces and bots"
+        ]
+      },
+      {
+        "key": "piiStrictness",
+        "title": "PII detection strictness",
+        "description": "strict also catches standalone 12-digit MyNumber candidates; standard requires hyphenation or nearby Japanese/English context words.",
+        "type": "string",
+        "default": "strict",
+        "enum": [
+          "strict",
+          "standard"
+        ],
+        "enumLabels": [
+          "Strict (Maximum protection)",
+          "Standard (Lower false positives)"
+        ]
+      },
+      {
+        "key": "allowedEmailDomains",
+        "title": "Allowed email domains",
+        "description": "Comma-separated domains exempted from email PII blocking (e.g. example.com,users.noreply.github.com).",
+        "type": "string",
+        "default": "example.com,example.org,users.noreply.github.com",
+        "maxLength": 1000
+      },
+      {
+        "key": "autoLockdownThreshold",
+        "title": "Session lockdown threshold",
+        "description": "Lock down outbound egress for a session after this many denied attempts in the same session.",
+        "type": "integer",
+        "default": 2,
+        "minimum": 1,
+        "maximum": 10
+      }
+    ]
+  }
+}

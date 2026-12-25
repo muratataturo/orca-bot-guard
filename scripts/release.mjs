@@ -1,0 +1,45 @@
+import { execFileSync } from 'node:child_process'
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const ROOT = path.resolve(__dirname, '..')
+
+const version = process.argv[2]
+if (!version || !/^\d+\.\d+\.\d+$/.test(version)) {
+  console.error('Usage: node scripts/release.mjs <X.Y.Z> [--tag]')
+  process.exit(1)
+}
+const doTag = process.argv.includes('--tag')
+
+// 1. Update orca-plugin.json
+const manifestPath = path.join(ROOT, 'orca-plugin.json')
+const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
+manifest.version = version
+fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8')
+
+// 2. Update package.json
+const pkgPath = path.join(ROOT, 'package.json')
+const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'))
+pkg.version = version
+fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n', 'utf8')
+
+// 3. Update src/core/version.mjs
+const verPath = path.join(ROOT, 'src', 'core', 'version.mjs')
+fs.writeFileSync(verPath, `export const VERSION = '${version}'\n`, 'utf8')
+
+// 4. Validate and run tests
+execFileSync(process.execPath, ['--test', 'test/defense-in-depth.test.mjs'], { cwd: ROOT, stdio: 'inherit' })
+execFileSync('orca', ['plugin', 'validate', '.', '--json'], { cwd: ROOT, stdio: 'inherit' })
+execFileSync('orca', ['plugin', 'test', '.', '--json'], { cwd: ROOT, stdio: 'inherit' })
+execFileSync('orca', ['plugin', 'check', '.', '--json'], { cwd: ROOT, stdio: 'inherit' })
+
+console.log(`Updated version lockstep to ${version} and verified all checks.`)
+
+if (doTag) {
+  execFileSync('git', ['add', 'orca-plugin.json', 'package.json', 'src/core/version.mjs'], { cwd: ROOT, stdio: 'inherit' })
+  execFileSync('git', ['commit', '-m', `chore: release v${version}`], { cwd: ROOT, stdio: 'inherit' })
+  execFileSync('git', ['tag', '-a', `v${version}`, '-m', `v${version}`], { cwd: ROOT, stdio: 'inherit' })
+  console.log(`Created commit and tag v${version}. Push with: git push origin main v${version}`)
+}
