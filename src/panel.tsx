@@ -172,11 +172,11 @@ export default function BotGuardPanel() {
               title={
                 memAlerts.length > 0
                   ? `${memAlerts.length} memory alert(s) found`
-                  : `7-Layer DLP & PII Defense Active (v${summary?.version ?? '0.1.0'})`
+                  : `7-Layer DLP & PII Defense Active (v${summary?.version ?? '0.2.0'})`
               }
             >
               <Text size="xs">
-                Scope: {summary?.config.scope ?? 'bots-only'} | PII: {summary?.config.piiStrictness ?? 'strict'} | Blocked: {stats.blocked} | Locked sessions: {stats.lockedSessions}
+                Engine: {summary?.engine ?? 'js-fallback'} | Scope: {summary?.config.scope ?? 'bots-only'} | PII: {summary?.config.piiStrictness ?? 'strict'} | Blocked: {stats.blocked} | Locked sessions: {stats.lockedSessions}
               </Text>
             </Callout>
 
@@ -216,11 +216,18 @@ export default function BotGuardPanel() {
 
             <Card title="Global Hook Layers" description="Multi-agent enforcement on Turn 1">
               <KeyValue
-                items={hooks.map((h) => ({
-                  label: h.agent,
-                  value: h.installed || h.ok ? 'Installed' : 'Not detected',
-                  tone: h.installed || h.ok ? 'success' : 'warning'
-                }))}
+                items={[
+                  {
+                    label: 'engine',
+                    value: summary?.engine === 'rust-native' ? 'rust-native (fast)' : 'js-fallback',
+                    tone: summary?.engine === 'rust-native' ? 'success' : 'accent'
+                  },
+                  ...hooks.map((h) => ({
+                    label: h.agent,
+                    value: h.installed || h.ok ? 'Installed' : 'Not detected',
+                    tone: h.installed || h.ok ? ('success' as const) : ('warning' as const)
+                  }))
+                ]}
               />
             </Card>
           </Stack>

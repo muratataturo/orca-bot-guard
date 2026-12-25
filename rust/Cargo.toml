@@ -1,0 +1,24 @@
+[package]
+name = "orca-bot-guard"
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+description = "Native Rust 7-layer DLP & PII defense-in-depth engine for Orca bots."
+
+[[bin]]
+name = "orca-bot-guard"
+path = "src/main.rs"
+
+[dependencies]
+aho-corasick = "1"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

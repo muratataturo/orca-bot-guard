@@ -6,6 +6,7 @@ import './protocol.ts'
 import { evaluateCommand } from './core/command-guard.mjs'
 import { checkSensitivePath, isBotMemoryPath, scanSecretsAndPII } from './core/detector.mjs'
 import {
+  downloadReleaseBinaryIfMissing,
   getHostSummary,
   provisionBotFolder,
   resolveBotContext,
@@ -111,7 +112,7 @@ function updateStatusBar(orca: OrcaWorkerApi, summary: HostSummary): void {
   const tone = memIssues > 0 ? 'warning' : isAudit ? 'accent' : 'success'
   const icon = memIssues > 0 ? 'warning' : 'check'
   const text = blocked > 0 ? `Bot Guard (${blocked})` : `Bot Guard · ${botCount}`
-  const tooltip = `Orca Bot Guard (${summary.config.mode}) — ${botCount} bot(s) protected, ${blocked} blocked, ${memIssues} memory alert(s)`
+  const tooltip = `Orca Bot Guard v${summary.version} (${summary.engine}, ${summary.config.mode}) — ${botCount} bot(s) protected, ${blocked} blocked, ${memIssues} memory alert(s)`
   void orca.host
     .call('statusBar.update', {
       id: 'bot-guard-status',
@@ -470,14 +471,17 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   })
 
-  // Initial sync & workspace cache warmup
+  // Initial sync & workspace cache warmup (+ async SHA-256 verified native binary fetch when absent)
   void (async () => {
     const settings = await readSettingsFromHost(orca)
     await refreshWorkspaceCache(orca)
-    if (Object.keys(settings).length > 0) {
-      runSync(orca, settings)
-    } else {
-      runSync(orca)
+    const initial = Object.keys(settings).length > 0 ? runSync(orca, settings) : runSync(orca)
+    if (initial.engine !== 'rust-native') {
+      const dl = await downloadReleaseBinaryIfMissing({ homeDir })
+      if (dl.ok && dl.downloaded) {
+        orca.log(`Downloaded verified native Rust engine: ${dl.nativeBinaryPath}`)
+        runSync(orca)
+      }
     }
   })()
 

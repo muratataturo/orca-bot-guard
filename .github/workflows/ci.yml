@@ -7,24 +7,39 @@ on:
   pull_request:
 
 jobs:
-  test:
+  test-rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path rust/Cargo.toml
+      - name: Build Rust release binary
+        run: cargo build --release --manifest-path rust/Cargo.toml
+      - name: Run Rust parity tests via Node
+        env:
+          ORCA_BOT_GUARD_NATIVE_BIN: ${{ github.workspace }}/rust/target/release/orca-bot-guard
+        run: node --test test/rust-parity.test.mjs
+
+  test-node:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Run defense-in-depth unit & E2E tests
+      - name: Run JS fallback unit & E2E tests
         run: node --test test/defense-in-depth.test.mjs
-      - name: Validate manifest JSON
+      - name: Validate manifest and version lockstep
         run: |
           node -e "
             const fs = require('node:fs');
             const m = JSON.parse(fs.readFileSync('orca-plugin.json', 'utf8'));
             const p = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+            const c = fs.readFileSync('rust/Cargo.toml', 'utf8').match(/^version\s*=\s*\"([^\"]+)\"/m)?.[1];
             if (m.manifestVersion !== 2) throw new Error('manifestVersion must be 2');
             if (m.id.startsWith('orca-')) throw new Error('id must not start with orca-');
-            if (m.version !== p.version) throw new Error('version mismatch between orca-plugin.json and package.json');
+            if (m.version !== p.version || m.version !== c) throw new Error('version mismatch: ' + [m.version, p.version, c]);
             if (!fs.existsSync(m.icon)) throw new Error('missing icon');
-            console.log('Manifest OK:', m.id, 'v' + m.version);
+            console.log('Manifest & Cargo lockstep OK:', m.id, 'v' + m.version);
           "

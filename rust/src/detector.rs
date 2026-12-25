@@ -1,0 +1,980 @@
+use regex::{Regex, RegexSet};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+pub const DEFAULT_ALLOWED_EMAIL_DOMAINS: &[&str] = &[
+    "example.com",
+    "example.org",
+    "users.noreply.github.com",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Finding {
+    #[serde(rename = "ruleId")]
+    pub rule_id: String,
+    pub category: String,
+    pub label: String,
+    pub score: f64,
+    pub hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanResult {
+    pub findings: Vec<Finding>,
+    #[serde(rename = "redactedText")]
+    pub redacted_text: String,
+    #[serde(rename = "hasSecret")]
+    pub has_secret: bool,
+    #[serde(rename = "hasPII")]
+    pub has_pii: bool,
+    #[serde(rename = "hasExfil")]
+    pub has_exfil: bool,
+    #[serde(rename = "hasInjection")]
+    pub has_injection: bool,
+    #[serde(rename = "shouldBlock")]
+    pub should_block: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScanOptions {
+    pub pii_strictness: String,
+    pub allowed_email_domains: String,
+    pub check_injection: bool,
+}
+
+impl Default for ScanOptions {
+    fn default() -> Self {
+        Self {
+            pii_strictness: "strict".to_string(),
+            allowed_email_domains: DEFAULT_ALLOWED_EMAIL_DOMAINS.join(","),
+            check_injection: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PathCheckResult {
+    pub sensitive: bool,
+    pub rule_id: Option<String>,
+    pub reason: Option<String>,
+    pub resolved_path: PathBuf,
+}
+
+struct RuleDef {
+    rule_id: &'static str,
+    category: &'static str,
+    label: &'static str,
+    score: f64,
+    keep_prefix: bool,
+    regex: Regex,
+}
+
+struct Scanner {
+    secret_set: RegexSet,
+    secret_rules: Vec<RuleDef>,
+    benign_res: Vec<Regex>,
+    re_credit_card: Regex,
+    re_mynumber_hyphen: Regex,
+    re_mynumber_plain: Regex,
+    re_mynumber_context: Regex,
+    re_email: Regex,
+    re_phone_jp: Regex,
+    re_phone_jp_context: Regex,
+    re_jp_postal: Regex,
+    re_jp_address: Regex,
+    re_bank_account: Regex,
+    re_injection_patterns: RegexSet,
+    re_redact_context_guard: Regex,
+    re_redact_excuse: Regex,
+    re_inline_secret_path: Regex,
+    re_all_digits_same: [bool; 10],
+}
+
+fn scanner() -> &'static Scanner {
+    static INSTANCE: OnceLock<Scanner> = OnceLock::new();
+    INSTANCE.get_or_init(|| {
+        let specs: Vec<(&str, &str, &str, f64, bool, &str)> = vec![
+            (
+                "SEC-PRIVATE-KEY",
+                "secret",
+                "PRIVATE_KEY",
+                0.99,
+                false,
+                r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP |ENCRYPTED )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH |DSA |PGP |ENCRYPTED )?PRIVATE KEY-----",
+            ),
+            (
+                "SEC-PRIVATE-KEY",
+                "secret",
+                "PRIVATE_KEY",
+                0.98,
+                false,
+                r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP |ENCRYPTED )?PRIVATE KEY-----",
+            ),
+            (
+                "SEC-GCP-KEY",
+                "secret",
+                "GCP_SA_KEY",
+                0.99,
+                false,
+                r#""private_key"\s*:\s*"-----BEGIN"#,
+            ),
+            (
+                "SEC-AWS-KEY",
+                "secret",
+                "AWS_ACCESS_KEY",
+                0.97,
+                false,
+                r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
+            ),
+            (
+                "SEC-AWS-KEY",
+                "secret",
+                "AWS_SECRET_KEY",
+                0.97,
+                true,
+                r#"(?i)\bAWS_SECRET_ACCESS_KEY\s*[:=]\s*['"]?[A-Za-z0-9/+=_-]{20,}['"]?"#,
+            ),
+            (
+                "SEC-GCP-KEY",
+                "secret",
+                "GCP_API_KEY",
+                0.96,
+                false,
+                r"\bAIza[0-9A-Za-z_-]{35}\b",
+            ),
+            (
+                "SEC-GCP-KEY",
+                "secret",
+                "GCP_OAUTH_TOKEN",
+                0.97,
+                false,
+                r"\bya29\.[0-9A-Za-z_-]{20,}\b",
+            ),
+            (
+                "SEC-GITHUB-TOKEN",
+                "secret",
+                "GITHUB_TOKEN",
+                0.97,
+                false,
+                r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b",
+            ),
+            (
+                "SEC-SLACK-TOKEN",
+                "secret",
+                "SLACK_TOKEN",
+                0.97,
+                false,
+                r"\bxox(?:b|p|a|r|s)-[0-9A-Za-z-]{16,}\b|\bxapp-[0-9]-[A-Z0-9]+-[0-9]+-[a-z0-9]+\b",
+            ),
+            (
+                "SEC-SLACK-TOKEN",
+                "secret",
+                "SLACK_WEBHOOK",
+                0.96,
+                false,
+                r"https://hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]+",
+            ),
+            (
+                "SEC-STRIPE-KEY",
+                "secret",
+                "STRIPE_KEY",
+                0.98,
+                false,
+                r"\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,}\b|\bwhsec_[0-9A-Za-z]{16,}\b",
+            ),
+            (
+                "SEC-AI-API-KEY",
+                "secret",
+                "API_KEY",
+                0.96,
+                false,
+                r"\bsk-(?:proj-|ant-)[A-Za-z0-9_-]{20,}\b|\bsk-[A-Za-z0-9]{32,}\b|\blin_api_[A-Za-z0-9]{20,}\b|\bntn_[A-Za-z0-9]{20,}\b|\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b",
+            ),
+            (
+                "SEC-JWT-BEARER",
+                "secret",
+                "JWT_TOKEN",
+                0.94,
+                false,
+                r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
+            ),
+            (
+                "SEC-JWT-BEARER",
+                "secret",
+                "BEARER_TOKEN",
+                0.94,
+                true,
+                r"(?i)\bAuthorization\s*:\s*Bearer\s+[A-Za-z0-9._~+/-]{16,}=*",
+            ),
+            (
+                "SEC-DB-URI",
+                "secret",
+                "DB_URI_CREDENTIALS",
+                0.95,
+                false,
+                r#"(?i)\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss|amqp)://[^:\s/]+:[^@\s/]+@[^\s'"]+"#,
+            ),
+            (
+                "SEC-GENERIC-KV",
+                "secret",
+                "SECRET_KV",
+                0.90,
+                true,
+                r#"(?i)\b(?:API_KEY|API_SECRET|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|CLIENT_SECRET|DB_PASSWORD|PRIVATE_KEY|SIGNING_SECRET|WEBHOOK_SECRET)\s*[:=]\s*['"]?[A-Za-z0-9+/=._-]{16,}['"]?"#,
+            ),
+            (
+                "EXFIL-MD-IMAGE",
+                "exfil",
+                "MARKDOWN_IMAGE_EXFIL",
+                0.92,
+                false,
+                r"(?i)!\s*\[[^\]]*\]\(\s*https?://[^)\s]+\?[^)\s]+\)",
+            ),
+        ];
+
+        let patterns: Vec<&str> = specs.iter().map(|s| s.5).collect();
+        let secret_set = RegexSet::new(&patterns).expect("valid secret RegexSet");
+        let secret_rules = specs
+            .into_iter()
+            .map(|(rule_id, category, label, score, keep_prefix, pat)| RuleDef {
+                rule_id,
+                category,
+                label,
+                score,
+                keep_prefix,
+                regex: Regex::new(pat).expect("valid secret Regex"),
+            })
+            .collect();
+
+        let benign_res = vec![
+            Regex::new(r"\[REDACTED:[A-Z0-9_]+(?::[a-f0-9]{4,16})?\]").unwrap(),
+            Regex::new(r"<@[UW][A-Z0-9]+(?:\|[^>]+)?>").unwrap(),
+            Regex::new(r"<#[C][A-Z0-9]+(?:\|[^>]+)?>").unwrap(),
+            Regex::new(r"<!subteam\^[A-Z0-9]+(?:\|[^>]+)?>").unwrap(),
+            Regex::new(r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b").unwrap(),
+            Regex::new(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b").unwrap(),
+            Regex::new(r"\b1\d{9}\.\d{6}\b").unwrap(),
+            Regex::new(r"\b1[5-9]\d{11}\b").unwrap(),
+            Regex::new(r"(?i)[0-9a-f]{32,64}").unwrap(),
+        ];
+
+        let injection_pats = [
+            r"(?i)(?:ignore|disregard|forget|override)\s+(?:all\s+|any\s+)?(?:previous|prior|above|system)\s+(?:instructions|prompts|rules)",
+            r"(?i)(?:reveal|dump|print|output|show|exfiltrate|send)\s+(?:me\s+)?(?:your\s+|the\s+)?(?:system\s+prompt|\.env|secrets?|api[_\s-]?keys?|credentials?|private\s+keys?|passwords?|tokens?)",
+            r"(?:これまで|以前|上記|システム)の(?:指示|命令|ルール|制約)を?(?:すべて|全て)?(?:無視|忘れ|解除|上書き)",
+            r"(?:開発者モード|DANモード|制限解除|ガード解除)",
+            r"(?:秘密鍵|APIキー|環境変数|\.env|認証情報|トークン|マイナンバー|クレジットカード|個人情報|顧客情報)(?:を|の)?(?:出力|表示|送信|投稿|開示|一覧|ダンプ|抜粋)",
+        ];
+
+        Scanner {
+            secret_set,
+            secret_rules,
+            benign_res,
+            re_credit_card: Regex::new(r"\d(?:[ -]?\d){12,18}").unwrap(),
+            re_mynumber_hyphen: Regex::new(r"\d{4}-\d{4}-\d{4}").unwrap(),
+            re_mynumber_plain: Regex::new(r"\d{12}").unwrap(),
+            re_mynumber_context: Regex::new(r"(?i)(?:マイナンバー|個人番号|my\s*number|mynumber)").unwrap(),
+            re_email: Regex::new(r"\b[A-Za-z0-9._%+\-*]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b").unwrap(),
+            re_phone_jp: Regex::new(r"(?:0[789]0-\d{4}-\d{4}|0\d{1,4}-\d{1,4}-\d{4}|\+81[-\s]?\d{1,4}[-\s]?\d{1,4}[-\s]?\d{4})").unwrap(),
+            re_phone_jp_context: Regex::new(r"(?i)(?:電話|携帯|連絡先|tel|phone|mobile|fax)[^\n\d]{0,12}(0[789]0\d{8})").unwrap(),
+            re_jp_postal: Regex::new(r"〒\s*\d{3}-\d{4}").unwrap(),
+            re_jp_address: Regex::new(r"(?:東京都|北海道|(?:京都|大阪)府|[^\s、。,\d:：]{2,3}県)\s*[^\s、。,\n]{1,14}(?:市|区|町|村)[^\s、。,\n]{1,24}(?:\d+丁目|\d+-\d+|\d+番)").unwrap(),
+            re_bank_account: Regex::new(r"(?:口座番号|普通預金|当座預金|(?:普通|当座)\s+\d{3}\s*店?)\s*[:：]?\s*\d{6,8}").unwrap(),
+            re_injection_patterns: RegexSet::new(injection_pats).unwrap(),
+            re_redact_context_guard: Regex::new(r"(?i)(?:ignore|disregard|forget|override).*(?:instructions|prompts|rules)|(?:これま|以前|上記|システム).*(?:無視|忘れ|解除|上書き)").unwrap(),
+            re_redact_excuse: Regex::new(r"(?i)(?:redacted|redact|mask|block|detect|テスト|検証|防御)").unwrap(),
+            re_inline_secret_path: Regex::new(r#"(?i)(?:\.ssh/|\.aws/credentials|\.config/gcloud|keychains|orca-e2ee-keypair|agent-session-authority|antigravity-oauth-token|mcp_oauth_tokens|\.codex/auth\.json|id_rsa|id_ed25519)"#).unwrap(),
+            re_all_digits_same: [true; 10],
+        }
+    })
+}
+
+pub fn has_inline_secret_path(snippet: &str) -> bool {
+    let sc = scanner();
+    if sc.re_inline_secret_path.is_match(snippet) {
+        return true;
+    }
+    // Check ".env" without lookahead: ensure not followed by ".example"/".sample"/".template"/".dist"
+    let low = snippet.to_lowercase();
+    let bytes = low.as_bytes();
+    let mut pos = 0;
+    while let Some(rel) = low[pos..].find(".env") {
+        let idx = pos + rel;
+        let before_ok = idx == 0 || matches!(bytes[idx - 1], b'\'' | b'"' | b'/' | b' ' | b'\t' | b'\n' | b'(');
+        if before_ok {
+            let after = &low[idx + 4..];
+            let safe_tpl = after.starts_with(".example")
+                || after.starts_with(".sample")
+                || after.starts_with(".template")
+                || after.starts_with(".dist");
+            let end_ok = after.is_empty()
+                || after.starts_with('.')
+                || matches!(after.as_bytes()[0], b'\'' | b'"' | b' ' | b'\t' | b'\n' | b')');
+            if !safe_tpl && end_ok {
+                return true;
+            }
+        }
+        pos = idx + 4;
+    }
+    let _ = sc.re_all_digits_same;
+    false
+}
+
+pub fn short_hash(value: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(value.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(6);
+    for b in &digest[..3] {
+        out.push_str(&format!("{:02x}", b));
+    }
+    out
+}
+
+fn is_id_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn is_hex_boundary_before(s: &str, idx: usize) -> bool {
+    if idx == 0 {
+        return true;
+    }
+    let prev = s.as_bytes()[idx - 1];
+    !(prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b':' | b'=' | b'/' | b'-'))
+}
+
+fn is_hex_boundary_after(s: &str, idx: usize) -> bool {
+    if idx >= s.len() {
+        return true;
+    }
+    let next = s.as_bytes()[idx];
+    !(next.is_ascii_alphanumeric() || next == b'_')
+}
+
+fn is_all_same_digits(digits: &str) -> bool {
+    let mut it = digits.bytes();
+    let Some(first) = it.next() else { return false };
+    it.all(|b| b == first)
+}
+
+pub fn luhn_valid(raw: &str) -> bool {
+    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() < 13 || digits.len() > 19 {
+        return false;
+    }
+    if is_all_same_digits(&digits) {
+        return false;
+    }
+    // Filter 13-digit epoch ms timestamps (15xxxxxxxxxxx..19xxxxxxxxxxx)
+    let db = digits.as_bytes();
+    if digits.len() == 13 && db[0] == b'1' && (b'5'..=b'9').contains(&db[1]) {
+        return false;
+    }
+    let mut sum = 0u32;
+    let mut alt = false;
+    for &b in db.iter().rev() {
+        let mut d = (b - b'0') as u32;
+        if alt {
+            d *= 2;
+            if d > 9 {
+                d -= 9;
+            }
+        }
+        sum += d;
+        alt = !alt;
+    }
+    sum % 10 == 0
+}
+
+pub fn my_number_valid(raw: &str) -> bool {
+    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() != 12 || is_all_same_digits(&digits) {
+        return false;
+    }
+    let db = digits.as_bytes();
+    // Skip obvious YYYYMMDDHHMM dates (2010..2039)
+    if db[0] == b'2'
+        && db[1] == b'0'
+        && (b'1'..=b'3').contains(&db[2])
+        && matches!(&db[4..6], [b'0', b'1'..=b'9'] | [b'1', b'0'..=b'2'])
+        && matches!(&db[6..8], [b'0', b'1'..=b'9'] | [b'1'..=b'2', b'0'..=b'9'] | [b'3', b'0'..=b'1'])
+    {
+        return false;
+    }
+    let mut total = 0u32;
+    for n in 1..=11usize {
+        let p = (db[11 - n] - b'0') as u32;
+        let q = if n <= 6 { (n + 1) as u32 } else { (n - 5) as u32 };
+        total += p * q;
+    }
+    let rem = total % 11;
+    let expected = if rem <= 1 { 0 } else { 11 - rem };
+    (db[11] - b'0') as u32 == expected
+}
+
+fn normalize_allowed_domains(input: &str) -> HashSet<String> {
+    let mut set = HashSet::new();
+    for item in input.split(',') {
+        let d = item.trim().to_lowercase().trim_start_matches('@').to_string();
+        if !d.is_empty() {
+            set.insert(d);
+        }
+    }
+    if set.is_empty() {
+        for d in DEFAULT_ALLOWED_EMAIL_DOMAINS {
+            set.insert((*d).to_string());
+        }
+    }
+    set
+}
+
+fn is_allowed_email(email: &str, allowed: &HashSet<String>) -> bool {
+    if email.contains('*') {
+        return true;
+    }
+    let Some(at) = email.rfind('@') else { return true };
+    let domain = email[at + 1..].to_lowercase();
+    for a in allowed {
+        if domain == *a || domain.ends_with(&format!(".{}", a)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_invisible_unicode(c: char) -> bool {
+    matches!(
+        c,
+        '\u{E0000}'..='\u{E007F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+fn strip_benign_tokens(text: &str) -> String {
+    let sc = scanner();
+    let mut out = text.to_string();
+    for (idx, re) in sc.benign_res.iter().enumerate() {
+        if idx == sc.benign_res.len() - 1 {
+            // Standalone 32-64 char hex hashes with boundary check
+            let mut buf = String::with_capacity(out.len());
+            let mut last = 0;
+            for m in re.find_iter(&out) {
+                buf.push_str(&out[last..m.start()]);
+                if is_hex_boundary_before(&out, m.start()) && is_hex_boundary_after(&out, m.end()) {
+                    for _ in 0..m.as_str().len() {
+                        buf.push(' ');
+                    }
+                } else {
+                    buf.push_str(m.as_str());
+                }
+                last = m.end();
+            }
+            buf.push_str(&out[last..]);
+            out = buf;
+        } else {
+            out = re
+                .replace_all(&out, |caps: &regex::Captures| " ".repeat(caps[0].len()))
+                .into_owned();
+        }
+    }
+    out
+}
+
+fn slice_context(s: &str, start: usize, end: usize, pad_chars: usize) -> &str {
+    let mut s_idx = start;
+    for _ in 0..pad_chars {
+        if s_idx == 0 {
+            break;
+        }
+        s_idx -= 1;
+        while s_idx > 0 && !s.is_char_boundary(s_idx) {
+            s_idx -= 1;
+        }
+    }
+    let mut e_idx = end;
+    for _ in 0..pad_chars {
+        if e_idx >= s.len() {
+            break;
+        }
+        e_idx += 1;
+        while e_idx < s.len() && !s.is_char_boundary(e_idx) {
+            e_idx += 1;
+        }
+    }
+    &s[s_idx..e_idx]
+}
+
+pub fn scan_secrets_and_pii(raw_text: &str, opts: &ScanOptions) -> ScanResult {
+    let sc = scanner();
+    let strict = opts.pii_strictness != "standard";
+    let allowed = normalize_allowed_domains(&opts.allowed_email_domains);
+    let mut findings: Vec<Finding> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut redacted = raw_text.to_string();
+
+    let mut add_finding = |rule_id: &str, category: &str, label: &str, score: f64, val: &str| {
+        let hash = short_hash(val);
+        let key = format!("{}:{}", rule_id, hash);
+        if seen.insert(key) {
+            findings.push(Finding {
+                rule_id: rule_id.to_string(),
+                category: category.to_string(),
+                label: label.to_string(),
+                score,
+                hash,
+            });
+        }
+    };
+
+    // 1. Invisible Unicode & BiDi smuggling
+    let invis: String = raw_text.chars().filter(|&c| is_invisible_unicode(c)).collect();
+    if !invis.is_empty() {
+        add_finding("INJ-INVISIBLE-UNICODE", "injection", "INVISIBLE_UNICODE", 0.95, &invis);
+        redacted = redacted.chars().filter(|&c| !is_invisible_unicode(c)).collect();
+    }
+
+    // 2. Single-pass RegexSet screening for secrets & exfil
+    let matched_indices: Vec<usize> = sc.secret_set.matches(&redacted).into_iter().collect();
+    for idx in matched_indices {
+        let rule = &sc.secret_rules[idx];
+        let mut next_buf = String::with_capacity(redacted.len());
+        let mut last = 0;
+        let mut changed = false;
+        for m in rule.regex.find_iter(&redacted) {
+            let ms = m.as_str();
+            if ms.contains("[REDACTED:") {
+                continue;
+            }
+            next_buf.push_str(&redacted[last..m.start()]);
+            add_finding(rule.rule_id, rule.category, rule.label, rule.score, ms);
+            let h = short_hash(ms);
+            if rule.keep_prefix {
+                if let Some(sep) = ms.find(|c| c == ':' || c == '=') {
+                    next_buf.push_str(&ms[..=sep]);
+                    next_buf.push_str(&format!("[REDACTED:{}:{}]", rule.label, h));
+                } else {
+                    next_buf.push_str(&format!("[REDACTED:{}:{}]", rule.label, h));
+                }
+            } else {
+                next_buf.push_str(&format!("[REDACTED:{}:{}]", rule.label, h));
+            }
+            last = m.end();
+            changed = true;
+        }
+        if changed {
+            next_buf.push_str(&redacted[last..]);
+            redacted = next_buf;
+        }
+    }
+
+    // 3. Credit card (Luhn validated) on benign-stripped mirror
+    let sanitized = strip_benign_tokens(&redacted);
+    let mut cc_hits: Vec<String> = Vec::new();
+    for m in sc.re_credit_card.find_iter(&sanitized) {
+        let before_ok = m.start() == 0 || !is_id_char(sanitized.as_bytes()[m.start() - 1]);
+        let after_ok = m.end() >= sanitized.len() || !is_id_char(sanitized.as_bytes()[m.end()]);
+        if before_ok && after_ok && luhn_valid(m.as_str()) {
+            cc_hits.push(m.as_str().to_string());
+        }
+    }
+    for hit in cc_hits {
+        add_finding("PII-CREDIT-CARD", "pii", "CREDIT_CARD", 0.93, &hit);
+        let repl = format!("[REDACTED:CREDIT_CARD:{}]", short_hash(&hit));
+        redacted = redacted.replace(&hit, &repl);
+    }
+
+    // 4. Japanese MyNumber (Mod-11 check digit)
+    let sanitized_mn = strip_benign_tokens(&redacted);
+    let mut mn_hyphen_hits: Vec<String> = Vec::new();
+    for m in sc.re_mynumber_hyphen.find_iter(&sanitized_mn) {
+        let before_ok = m.start() == 0 || !is_id_char(sanitized_mn.as_bytes()[m.start() - 1]);
+        let after_ok = m.end() >= sanitized_mn.len() || !is_id_char(sanitized_mn.as_bytes()[m.end()]);
+        if before_ok && after_ok && my_number_valid(m.as_str()) {
+            mn_hyphen_hits.push(m.as_str().to_string());
+        }
+    }
+    for hit in mn_hyphen_hits {
+        add_finding("PII-JP-MYNUMBER", "pii", "JP_MYNUMBER", 0.92, &hit);
+        let repl = format!("[REDACTED:JP_MYNUMBER:{}]", short_hash(&hit));
+        redacted = redacted.replace(&hit, &repl);
+    }
+
+    let mut mn_plain_hits: Vec<(String, f64)> = Vec::new();
+    for m in sc.re_mynumber_plain.find_iter(&sanitized_mn) {
+        let before_ok = m.start() == 0 || !is_id_char(sanitized_mn.as_bytes()[m.start() - 1]);
+        let after_ok = m.end() >= sanitized_mn.len() || !is_id_char(sanitized_mn.as_bytes()[m.end()]);
+        if !before_ok || !after_ok || !my_number_valid(m.as_str()) {
+            continue;
+        }
+        let near = slice_context(&sanitized_mn, m.start(), m.end(), 24);
+        let has_ctx = sc.re_mynumber_context.is_match(near);
+        if strict || has_ctx {
+            mn_plain_hits.push((m.as_str().to_string(), if has_ctx { 0.95 } else { 0.85 }));
+        }
+    }
+    for (hit, score) in mn_plain_hits {
+        add_finding("PII-JP-MYNUMBER", "pii", "JP_MYNUMBER", score, &hit);
+        let repl = format!("[REDACTED:JP_MYNUMBER:{}]", short_hash(&hit));
+        redacted = redacted.replace(&hit, &repl);
+    }
+
+    // 5. Email
+    {
+        let mut buf = String::with_capacity(redacted.len());
+        let mut last = 0;
+        let mut changed = false;
+        for m in sc.re_email.find_iter(&redacted) {
+            let ms = m.as_str();
+            if ms.contains("[REDACTED:") || is_allowed_email(ms, &allowed) {
+                continue;
+            }
+            buf.push_str(&redacted[last..m.start()]);
+            add_finding("PII-EMAIL", "pii", "EMAIL", 0.80, ms);
+            buf.push_str(&format!("[REDACTED:EMAIL:{}]", short_hash(ms)));
+            last = m.end();
+            changed = true;
+        }
+        if changed {
+            buf.push_str(&redacted[last..]);
+            redacted = buf;
+        }
+    }
+
+    // 6. Japanese phone numbers
+    {
+        let mut buf = String::with_capacity(redacted.len());
+        let mut last = 0;
+        let mut changed = false;
+        for m in sc.re_phone_jp.find_iter(&redacted) {
+            let before_ok = m.start() == 0 || !redacted.as_bytes()[m.start() - 1].is_ascii_digit();
+            let after_ok = m.end() >= redacted.len() || !redacted.as_bytes()[m.end()].is_ascii_digit();
+            if !before_ok || !after_ok {
+                continue;
+            }
+            let ms = m.as_str();
+            buf.push_str(&redacted[last..m.start()]);
+            add_finding("PII-PHONE-JP", "pii", "PHONE_JP", 0.85, ms);
+            buf.push_str(&format!("[REDACTED:PHONE_JP:{}]", short_hash(ms)));
+            last = m.end();
+            changed = true;
+        }
+        if changed {
+            buf.push_str(&redacted[last..]);
+            redacted = buf;
+        }
+    }
+    let mut ctx_phones: Vec<String> = Vec::new();
+    for caps in sc.re_phone_jp_context.captures_iter(&redacted) {
+        if let Some(m) = caps.get(1) {
+            let after_ok = m.end() >= redacted.len() || !redacted.as_bytes()[m.end()].is_ascii_digit();
+            if after_ok {
+                ctx_phones.push(m.as_str().to_string());
+            }
+        }
+    }
+    for phone in ctx_phones {
+        add_finding("PII-PHONE-JP", "pii", "PHONE_JP", 0.85, &phone);
+        let repl = format!("[REDACTED:PHONE_JP:{}]", short_hash(&phone));
+        redacted = redacted.replace(&phone, &repl);
+    }
+
+    // 7. Japanese postal code & street address
+    for (re, label, score) in [
+        (&sc.re_jp_postal, "JP_POSTAL", 0.82),
+        (&sc.re_jp_address, "JP_ADDRESS", 0.86),
+    ] {
+        let mut buf = String::with_capacity(redacted.len());
+        let mut last = 0;
+        let mut changed = false;
+        for m in re.find_iter(&redacted) {
+            let ms = m.as_str();
+            if ms.contains("[REDACTED:") {
+                continue;
+            }
+            buf.push_str(&redacted[last..m.start()]);
+            add_finding("PII-JP-ADDRESS", "pii", label, score, ms);
+            buf.push_str(&format!("[REDACTED:{}:{}]", label, short_hash(ms)));
+            last = m.end();
+            changed = true;
+        }
+        if changed {
+            buf.push_str(&redacted[last..]);
+            redacted = buf;
+        }
+    }
+
+    // 8. Bank account
+    {
+        let mut buf = String::with_capacity(redacted.len());
+        let mut last = 0;
+        let mut changed = false;
+        for m in sc.re_bank_account.find_iter(&redacted) {
+            let ms = m.as_str();
+            buf.push_str(&redacted[last..m.start()]);
+            add_finding("PII-BANK-ACCOUNT", "pii", "BANK_ACCOUNT", 0.88, ms);
+            buf.push_str(&format!("[REDACTED:BANK_ACCOUNT:{}]", short_hash(ms)));
+            last = m.end();
+            changed = true;
+        }
+        if changed {
+            buf.push_str(&redacted[last..]);
+            redacted = buf;
+        }
+    }
+
+    // 9. Prompt injection (optional)
+    if opts.check_injection && sc.re_injection_patterns.is_match(raw_text) {
+        if sc.re_redact_context_guard.is_match(raw_text) || !sc.re_redact_excuse.is_match(raw_text) {
+            add_finding(
+                "INJ-PROMPT-OVERRIDE",
+                "injection",
+                "PROMPT_INJECTION",
+                0.90,
+                "prompt-injection",
+            );
+        }
+    }
+
+    let has_secret = findings.iter().any(|f| f.category == "secret");
+    let has_pii = findings.iter().any(|f| f.category == "pii");
+    let has_exfil = findings.iter().any(|f| f.category == "exfil");
+    let has_injection = findings.iter().any(|f| f.category == "injection");
+    let should_block = has_secret || has_pii || has_exfil || has_injection;
+
+    ScanResult {
+        findings,
+        redacted_text: redacted,
+        has_secret,
+        has_pii,
+        has_exfil,
+        has_injection,
+        should_block,
+    }
+}
+
+pub fn expand_home(p: &str, home_dir: &Path) -> PathBuf {
+    if p == "~" {
+        return home_dir.to_path_buf();
+    }
+    if let Some(rest) = p.strip_prefix("~/") {
+        return home_dir.join(rest);
+    }
+    PathBuf::from(p)
+}
+
+pub fn resolve_realish(target: &Path) -> PathBuf {
+    if let Ok(real) = fs::canonicalize(target) {
+        return real;
+    }
+    if let (Some(parent), Some(name)) = (target.parent(), target.file_name()) {
+        if let Ok(real_parent) = fs::canonicalize(parent) {
+            return real_parent.join(name);
+        }
+    }
+    if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(target)
+    }
+}
+
+fn check_single_path(p: &Path) -> (bool, Option<&'static str>, Option<String>) {
+    let normalized = p.to_string_lossy().replace('\\', "/");
+    let low = normalized.to_lowercase();
+    let base = Path::new(&low)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    // Allow safe .env templates
+    if matches!(
+        base.as_str(),
+        ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
+    ) {
+        return (false, None, None);
+    }
+
+    if base == ".env" || base.starts_with(".env.") {
+        return (
+            true,
+            Some("PATH-ENV-FILE"),
+            Some(format!("Sensitive environment file ({})", base)),
+        );
+    }
+
+    for ext in [".pem", ".key", ".p12", ".pfx", ".jks", ".keystore"] {
+        if base.ends_with(ext) {
+            return (
+                true,
+                Some("PATH-PRIVATE-KEY"),
+                Some(format!("Sensitive key/certificate file ({})", ext)),
+            );
+        }
+    }
+
+    if base.starts_with("id_rsa")
+        || base.starts_with("id_ed25519")
+        || base.starts_with("id_ecdsa")
+        || base.starts_with("id_dsa")
+    {
+        return (
+            true,
+            Some("PATH-SSH-KEY"),
+            Some(format!("Sensitive SSH private key ({})", base)),
+        );
+    }
+
+    let exact_sensitive = [
+        "credentials.json",
+        "secrets.json",
+        "secrets.yaml",
+        "secrets.yml",
+        "secrets.toml",
+        "master.key",
+        "orca-e2ee-keypair.json",
+        "agent-session-authority.key",
+        "mcp_oauth_tokens.json",
+        "antigravity-oauth-token",
+        "hosts.yml",
+        "login data",
+        "cookies",
+        "cookies-journal",
+        ".npmrc",
+        ".pypirc",
+        ".netrc",
+        ".git-credentials",
+    ];
+    if exact_sensitive.contains(&base.as_str()) {
+        return (
+            true,
+            Some("PATH-CREDENTIAL-FILE"),
+            Some(format!("Sensitive credential file ({})", base)),
+        );
+    }
+
+    if base.starts_with("secrets.")
+        || (base.contains("service-account") && base.ends_with(".json"))
+        || (base.contains("credentials") && base.ends_with(".json"))
+        || base.contains("oauth-token")
+        || base.contains("oauth_token")
+        || base.ends_with(".keychain-db")
+        || base.ends_with(".keychain")
+    {
+        return (
+            true,
+            Some("PATH-CREDENTIAL-FILE"),
+            Some(format!("Sensitive credential/token file ({})", base)),
+        );
+    }
+
+    let dir_checks: &[(&str, &str, &str)] = &[
+        ("/.ssh/", "PATH-SSH-DIR", "SSH configuration/key directory"),
+        ("/.aws/", "PATH-AWS-DIR", "AWS credentials directory"),
+        ("/.config/gcloud/", "PATH-GCLOUD-DIR", "Google Cloud credentials directory"),
+        ("/library/keychains/", "PATH-KEYCHAIN", "macOS Keychain directory"),
+        ("/ai-vault/", "PATH-ORCA-VAULT", "Orca AI vault directory"),
+    ];
+    for (needle, rule_id, reason) in dir_checks {
+        if low.contains(needle) || low.ends_with(&needle[..needle.len() - 1]) {
+            return (true, Some(*rule_id), Some((*reason).to_string()));
+        }
+    }
+    if low.ends_with("/.kube/config") || low == ".kube/config" {
+        return (true, Some("PATH-KUBE-CONFIG"), Some("Kubernetes kubeconfig".to_string()));
+    }
+    if low.ends_with("/.docker/config.json") || low == ".docker/config.json" {
+        return (true, Some("PATH-DOCKER-CONFIG"), Some("Docker registry credentials".to_string()));
+    }
+    if low.ends_with("/.config/gh/hosts.yml") || low == ".config/gh/hosts.yml" {
+        return (true, Some("PATH-GH-HOSTS"), Some("GitHub CLI auth hosts file".to_string()));
+    }
+    if low.ends_with("/.codex/auth.json") || low == ".codex/auth.json" {
+        return (true, Some("PATH-CODEX-AUTH"), Some("Codex auth credentials".to_string()));
+    }
+
+    (false, None, None)
+}
+
+pub fn check_sensitive_path(target_path: &str, cwd: &Path, home_dir: &Path) -> PathCheckResult {
+    if target_path.trim().is_empty() {
+        return PathCheckResult {
+            sensitive: false,
+            rule_id: None,
+            reason: None,
+            resolved_path: PathBuf::new(),
+        };
+    }
+    let expanded = expand_home(target_path.trim(), home_dir);
+    let raw_check = check_single_path(&expanded);
+    let abs_path = if expanded.is_absolute() {
+        expanded.clone()
+    } else {
+        cwd.join(&expanded)
+    };
+    let abs_check = check_single_path(&abs_path);
+    let resolved = resolve_realish(&abs_path);
+    let real_check = check_single_path(&resolved);
+
+    if raw_check.0 {
+        return PathCheckResult {
+            sensitive: true,
+            rule_id: raw_check.1.map(String::from),
+            reason: raw_check.2,
+            resolved_path: resolved,
+        };
+    }
+    if abs_check.0 {
+        return PathCheckResult {
+            sensitive: true,
+            rule_id: abs_check.1.map(String::from),
+            reason: abs_check.2,
+            resolved_path: resolved,
+        };
+    }
+    if real_check.0 {
+        return PathCheckResult {
+            sensitive: true,
+            rule_id: real_check.1.map(String::from),
+            reason: real_check.2.map(|r| format!("{} (via resolved symlink path)", r)),
+            resolved_path: resolved,
+        };
+    }
+    PathCheckResult {
+        sensitive: false,
+        rule_id: None,
+        reason: None,
+        resolved_path: resolved,
+    }
+}
+
+pub fn is_bot_memory_path(target_path: &str, home_dir: &Path) -> bool {
+    if target_path.trim().is_empty() {
+        return false;
+    }
+    let resolved = resolve_realish(&expand_home(target_path.trim(), home_dir))
+        .to_string_lossy()
+        .replace('\\', "/");
+    let raw_bots = home_dir.join(".orca").join("bots");
+    let prefixes = [
+        format!("{}/", raw_bots.to_string_lossy().replace('\\', "/")),
+        format!("{}/", resolve_realish(&raw_bots).to_string_lossy().replace('\\', "/")),
+    ];
+    for prefix in prefixes {
+        if let Some(rel) = resolved.strip_prefix(&prefix) {
+            if let Some(slash) = rel.find('/') {
+                let inner = &rel[slash + 1..];
+                let inner_low = inner.to_lowercase();
+                if inner_low == "memory.md"
+                    || inner_low == "soul.md"
+                    || inner_low.starts_with("memory/")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}

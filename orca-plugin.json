@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "bot-guard",
   "name": "Bot Guard — DLP & PII Defense",
-  "version": "0.1.0",
-  "description": "Multi-layer confidential data (DLP) and personal information (PII) defense-in-depth for all current and future Orca bots.",
+  "version": "0.2.0",
+  "description": "Multi-layer confidential data (DLP) and personal information (PII) defense-in-depth for all current and future Orca bots (native Rust engine).",
   "author": {
     "name": "muratataturo",
     "url": "https://github.com/muratataturo"

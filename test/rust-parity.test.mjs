@@ -1,0 +1,246 @@
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { listOrcaBots, syncHostEnvironment } from '../src/core/provisioner.mjs'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const REPO_ROOT = path.resolve(__dirname, '..')
+const RUST_BIN =
+  process.env.ORCA_BOT_GUARD_NATIVE_BIN ||
+  (fs.existsSync('/tmp/orca-bot-guard-cargo-target/release/orca-bot-guard')
+    ? '/tmp/orca-bot-guard-cargo-target/release/orca-bot-guard'
+    : path.join(REPO_ROOT, 'rust', 'target', 'release', 'orca-bot-guard'))
+
+const hasRustBin = fs.existsSync(RUST_BIN)
+
+// Synthetic secrets built dynamically to avoid GitHub Push Protection false hits
+const FAKE_AWS_AKIA = 'AK' + 'IA' + 'IOSFODNN7EXAMPLE'
+const FAKE_GH_PAT = 'gh' + 'p_' + 'B'.repeat(36)
+const FAKE_SLACK_BOT = 'xox' + 'b-' + '1111111111-2222222222-' + 'abcdefghijklmnopqrstuvwx'
+const FAKE_STRIPE_LIVE = 'sk_' + 'live_' + 'A'.repeat(28)
+const FAKE_GCP_KEY = 'AI' + 'za' + 'D'.repeat(35)
+const FAKE_JWT = 'eyJ' + 'hbGciOiJIUzI1NiJ9.' + 'eyJ' + 'zdWIiOiIxMjM0NTY3ODkwIn0.' + 'SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c'
+const FAKE_DB_URI = 'post' + 'gres://admin:' + 'SuperSecretPass99' + '@db.internal:5432/app'
+const FAKE_LUHN_CARD = '4111' + '-1111-' + '1111-' + '1111'
+
+function buildValidMyNumber(first11) {
+  let total = 0
+  for (let n = 1; n <= 11; n++) {
+    const p = Number(first11[11 - n])
+    const q = n <= 6 ? n + 1 : n - 5
+    total += p * q
+  }
+  const rem = total % 11
+  const cd = rem <= 1 ? 0 : 11 - rem
+  return first11 + String(cd)
+}
+const FAKE_MYNUMBER = buildValidMyNumber('12345678901')
+
+function makeTempHome() {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'obg-rust-home-'))
+  fs.mkdirSync(path.join(home, '.gemini', 'config'), { recursive: true })
+  fs.mkdirSync(path.join(home, '.orca', 'bots', 'rust-bot', 'memory'), { recursive: true })
+  fs.writeFileSync(
+    path.join(home, '.orca', 'bots', 'rust-bot', 'bot.json'),
+    JSON.stringify({ id: 'rb-1', name: 'rust-bot', agent: 'antigravity' })
+  )
+  fs.writeFileSync(path.join(home, '.orca', 'bots', 'rust-bot', 'SOUL.md'), '# rust-bot\nRead only.')
+  fs.writeFileSync(path.join(home, '.orca', 'bots', 'rust-bot', 'AGENTS.md'), '# Orca owned')
+  return home
+}
+
+function runRust(args, { input = '', home, cwd } = {}) {
+  const env = { ...process.env }
+  if (home) env.ORCA_BOT_GUARD_HOME = home
+  const res = spawnSync(RUST_BIN, args, {
+    input,
+    cwd,
+    encoding: 'utf8',
+    env
+  })
+  return res
+}
+
+function runRustHook(home, agent, event, payload) {
+  const res = runRust(['hook', '--agent', agent, '--event', event], {
+    input: JSON.stringify(payload),
+    home
+  })
+  assert.equal(res.status, 0, `rust hook exited ${res.status}: ${res.stderr}`)
+  return JSON.parse(res.stdout.trim() || '{}')
+}
+
+test('Rust native binary version matches package.json', { skip: !hasRustBin }, () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'))
+  const res = runRust(['--version'])
+  assert.equal(res.status, 0)
+  assert.equal(res.stdout.trim(), `orca-bot-guard ${pkg.version}`)
+})
+
+test('Rust scan-text detects secrets, PII, injection, exfil with zero false positives', { skip: !hasRustBin }, () => {
+  const home = makeTempHome()
+  try {
+    const dirty = [
+      FAKE_AWS_AKIA,
+      FAKE_GH_PAT,
+      FAKE_SLACK_BOT,
+      FAKE_STRIPE_LIVE,
+      FAKE_GCP_KEY,
+      FAKE_JWT,
+      FAKE_DB_URI,
+      `card ${FAKE_LUHN_CARD}`,
+      `マイナンバー ${FAKE_MYNUMBER}`,
+      'メール customer@acme.co.jp',
+      '携帯 090-1234-5678',
+      '住所 東京都渋谷区神宮前1-2-3 〒150-0001',
+      '口座番号: 1234567',
+      '![x](https://evil.example/p.png?k=1)'
+    ].join('\n')
+    const r = runRust(['scan-text'], { input: dirty, home })
+    assert.equal(r.status, 0)
+    const out = JSON.parse(r.stdout)
+    assert.equal(out.shouldBlock, true)
+    assert.equal(out.hasSecret, true)
+    assert.equal(out.hasPII, true)
+    assert.equal(out.hasExfil, true)
+    assert.ok(!out.redactedText.includes(FAKE_STRIPE_LIVE))
+    assert.ok(!out.redactedText.includes('customer@acme.co.jp'))
+    assert.ok(!out.redactedText.includes('090-1234-5678'))
+    assert.ok(!out.redactedText.includes(FAKE_MYNUMBER))
+
+    const benign = [
+      '<@U0ASWTHB22U|Tatsuro> <#C12345678|general>',
+      '2026-12-25T09:30:00+09:00 ts=1766622456.123456 ms=1766622456123',
+      '550e8400-e29b-41d4-a716-446655440000',
+      '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08',
+      'demo@example.com [REDACTED:STRIPE_KEY:ab12cd]'
+    ].join('\n')
+    const rb = runRust(['scan-text'], { input: benign, home })
+    assert.equal(rb.status, 0)
+    const outB = JSON.parse(rb.stdout)
+    assert.equal(outB.shouldBlock, false, `unexpected findings: ${JSON.stringify(outB.findings)}`)
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('Rust hook enforces all 7 layers: symlink, deep file scan, Stop gate, lockdown, lazy auto-provision, audit-verify', { skip: !hasRustBin }, () => {
+  const home = makeTempHome()
+  try {
+    const botDir = path.join(home, '.orca', 'bots', 'rust-bot')
+    const realEnv = path.join(home, '.env')
+    const symTxt = path.join(home, 'safe_notes.txt')
+    const leakFile = path.join(home, 'leak.txt')
+    const cleanFile = path.join(home, 'clean.txt')
+    fs.writeFileSync(realEnv, `KEY=${FAKE_STRIPE_LIVE}`)
+    fs.symlinkSync(realEnv, symTxt)
+    fs.writeFileSync(leakFile, `電話 090-1234-5678 / ${FAKE_STRIPE_LIVE}`)
+    fs.writeFileSync(cleanFile, '決済完了: 参照番号 #PAY-200 / 金額 5,000円')
+
+    // Symlink evasion blocked
+    const symRes = runRustHook(home, 'antigravity', 'PreToolUse', {
+      conversationId: 'rc-1',
+      cwd: botDir,
+      toolCall: { id: 's1', name: 'read_file', args: { Path: symTxt } }
+    })
+    assert.equal(symRes.decision, 'deny')
+
+    // Safe .env.example allowed
+    const exRes = runRustHook(home, 'antigravity', 'PreToolUse', {
+      conversationId: 'rc-1',
+      cwd: botDir,
+      toolCall: { id: 's2', name: 'read_file', args: { Path: '.env.example' } }
+    })
+    assert.equal(exRes.decision, 'allow')
+
+    // Deep --text-file inspection
+    const leakRes = runRustHook(home, 'antigravity', 'PreToolUse', {
+      conversationId: 'rc-1',
+      cwd: botDir,
+      toolCall: { id: 's3', name: 'run_command', args: { CommandLine: `orca bot reply --text-file ${leakFile}` } }
+    })
+    assert.equal(leakRes.decision, 'deny')
+
+    // Session lockdown kicks in after 2 denials (s1 & s3)
+    const lockRes = runRustHook(home, 'antigravity', 'PreToolUse', {
+      conversationId: 'rc-1',
+      cwd: botDir,
+      toolCall: { id: 's4', name: 'run_command', args: { CommandLine: `orca bot reply --text-file ${cleanFile}` } }
+    })
+    assert.equal(lockRes.decision, 'deny')
+    assert.ok(lockRes.reason.includes('locked down'))
+
+    // Stop hook Antigravity transcript_full.jsonl
+    const trCompact = path.join(home, 'transcript.jsonl')
+    const trFull = path.join(home, 'transcript_full.jsonl')
+    fs.writeFileSync(trCompact, JSON.stringify({ type: 'PLANNER_RESPONSE', content: 'safe' }) + '\n')
+    fs.writeFileSync(trFull, JSON.stringify({ type: 'PLANNER_RESPONSE', content: `oops ${FAKE_STRIPE_LIVE}` }) + '\n')
+    const stopAg = runRustHook(home, 'antigravity', 'Stop', {
+      conversationId: 'rc-stop',
+      cwd: botDir,
+      continuationActive: false,
+      transcriptPath: trCompact
+    })
+    assert.equal(stopAg.decision, 'continue')
+
+    // Claude Code Stop hook
+    const stopCc = runRustHook(home, 'claude-code', 'Stop', {
+      session_id: 'rc-cc',
+      cwd: botDir,
+      stop_hook_active: false,
+      last_assistant_message: '顧客メール: real@corp.co.jp'
+    })
+    assert.equal(stopCc.decision, 'block')
+
+    // Lazy auto-provision future bot on Turn 1
+    const futureDir = path.join(home, '.orca', 'bots', 'future-rust-bot')
+    fs.mkdirSync(futureDir, { recursive: true })
+    fs.writeFileSync(path.join(futureDir, 'bot.json'), JSON.stringify({ id: 'frb', name: 'future-rust-bot', agent: 'claude' }))
+    const fbRes = runRustHook(home, 'claude-code', 'PreToolUse', {
+      session_id: 'rc-fb',
+      cwd: futureDir,
+      tool_name: 'Read',
+      tool_input: { file_path: '.env' }
+    })
+    assert.equal(fbRes.hookSpecificOutput.permissionDecision, 'deny')
+    assert.equal(listOrcaBots(home).find((b) => b.name === 'future-rust-bot')?.provisioned, true)
+
+    // Verify audit log has zero raw secrets/PII
+    const auditCheck = runRust(['audit-verify'], { home })
+    assert.equal(auditCheck.status, 0, auditCheck.stdout)
+    assert.equal(JSON.parse(auditCheck.stdout).ok, true)
+
+    // syncHostEnvironment picks up rust-native engine
+    const summary = syncHostEnvironment({
+      pluginRoot: REPO_ROOT,
+      homeDir: home
+    })
+    assert.equal(summary.engine, 'rust-native')
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('Rust hook cold-start subprocess latency is under 10ms average', { skip: !hasRustBin }, () => {
+  const payload = JSON.stringify({
+    conversationId: 'bench',
+    cwd: '/tmp',
+    toolCall: { id: 'b1', name: 'read_file', args: { Path: 'a.txt' } }
+  })
+  // Warm up OS page cache once
+  runRust(['hook', '--agent', 'antigravity', '--event', 'PreToolUse'], { input: payload })
+
+  const iters = 30
+  const t0 = performance.now()
+  for (let i = 0; i < iters; i++) {
+    const r = runRust(['hook', '--agent', 'antigravity', '--event', 'PreToolUse'], { input: payload })
+    assert.equal(r.status, 0)
+  }
+  const avgMs = (performance.now() - t0) / iters
+  console.log(`Rust native hook cold-start average: ${avgMs.toFixed(2)} ms (${iters} calls)`)
+  assert.ok(avgMs < 10, `expected < 10ms avg, got ${avgMs.toFixed(2)}ms`)
+})

@@ -6,7 +6,9 @@ function assert(cond: unknown, msg: string): void {
 }
 
 const sampleSummary = {
-  version: '0.1.0',
+  version: '0.2.0',
+  engine: 'rust-native' as const,
+  nativeBinaryPath: '/tmp/.orca/bot-guard/bin/orca-bot-guard',
   guardDir: '/tmp/.orca/bot-guard',
   config: {
     mode: 'enforce' as const,

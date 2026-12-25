@@ -1,8 +1,21 @@
 # Orca Bot Guard (`muratataturo.bot-guard`)
 
-**すべての既存・新規 Orca Bots に機密情報（シークレット・鍵・トークン）と個人情報（PII）の漏えいを防ぐ 7 層多層防御を導入する Orca Extension です。**
+**すべての既存・新規 Orca Bots に機密情報（シークレット・鍵・トークン）と個人情報（PII）の漏えいを防ぐ 7 層多層防御を導入する、Rust ネイティブエンジン搭載 Orca Extension です。**
 
-Multi-layer DLP & PII defense-in-depth extension for **all current and future Orca bots** (`~/.orca/bots/*`). Zero npm dependencies.
+Multi-layer DLP & PII defense-in-depth extension for **all current and future Orca bots** (`~/.orca/bots/*`), powered by a linear-time $O(N)$ **native Rust core binary** (`v0.2.0`) with automatic JS fallback.
+
+---
+
+## パフォーマンス実測（Darwin arm64）
+
+| 計測項目 | `v0.1.0` (Node.js) | `v0.2.0` (Rust native) | 高速化倍率 |
+| :--- | ---: | ---: | ---: |
+| `PreToolUse` 高速パス（非 Bot コールドスタート） | `33.13 ms/回` | **`3.18 ms/回`**（Node `spawnSync`: `1.82 ms`） | **10.4x – 18x** |
+| 3.8 MiB 参照ファイル深部検査（`--text-file`） | `114.03 ms/回` | **`2.91 ms/回`** | **39.2x** |
+
+- `regex::RegexSet` + `aho-corasick` による 1 パス線形時間 $O(N)$ 走査で ReDoS を構造的に排除。
+- バイナリサイズ: 約 `1.7 MiB`（stripped release binary）。
+- 未対応プラットフォームやオフライン時は自動的に JS ランタイムへフォールバック。
 
 ---
 
@@ -26,12 +39,12 @@ Multi-layer DLP & PII defense-in-depth extension for **all current and future Or
 
 ```bash
 # 最新リリースタグからインストール（初回は承認フィンガープリントが返ります）
-orca plugin install muratataturo/orca-bot-guard@v0.1.0 --json
+orca plugin install muratataturo/orca-bot-guard@v0.2.0 --json
 
 # 表示された権限・公開元を確認した上で、返されたフィンガープリントで承認
-orca plugin install muratataturo/orca-bot-guard@v0.1.0 --approve <fingerprint> --json
+orca plugin install muratataturo/orca-bot-guard@v0.2.0 --approve <fingerprint> --json
 
-# アップデート（バージョン管理）
+# アップデート（バージョン管理：v0.1.0 → v0.2.0 もそのまま更新可能）
 orca plugin update muratataturo.bot-guard --json
 ```
 
@@ -66,11 +79,12 @@ node ~/.orca/bot-guard/bin/orca-bot-guard.mjs uninstall-hooks # グローバル�
 ## バージョン管理・開発・テスト / Versioning & Development
 
 ```bash
-npm test                  # 15 コア & E2E テスト実行
+npm run build:rust        # Rust リリースバイナリをビルド（-- --install --package 可）
+npm test                  # JS + Rust パリティ E2E テスト実行
 npm run validate          # orca plugin validate
-npm run plugin-test       # orca plugin test（Panel + Worker + Core）
+npm run plugin-test       # orca plugin test（Panel + Worker + Core + Rust）
 npm run check             # orca plugin check（全パネルシナリオ描画検証）
-node scripts/release.mjs 0.2.0 --tag  # バージョン同期更新・全検証・タグ作成
+node scripts/release.mjs 0.3.0 --tag  # バージョン同期更新（manifest/package/version/Cargo.toml）・全検証・タグ作成
 ```
 
 ## License

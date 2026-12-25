@@ -1,4 +1,7 @@
+import { spawnSync } from 'node:child_process'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
+import https from 'node:https'
 import os from 'node:os'
 import path from 'node:path'
 import { scanSecretsAndPII } from './detector.mjs'
@@ -12,6 +15,9 @@ import {
   saveConfig
 } from './state-audit.mjs'
 import { VERSION } from './version.mjs'
+
+const RELEASE_REPO = 'muratataturo/orca-bot-guard'
+const DEFAULT_CARGO_TARGET_BIN = '/tmp/orca-bot-guard-cargo-target/release/orca-bot-guard'
 
 const CLAUDE_DENY_PATTERNS = [
   'Read(**/.env)',
@@ -38,7 +44,7 @@ const CLAUDE_DENY_PATTERNS = [
 const BOT_GUARD_RULES_MD = `<!-- MANAGED BY orca-bot-guard v${VERSION} — Do not edit directly -->
 # Orca Bot Guard — Mandatory DLP & PII Protection Rules
 
-You are protected by **Orca Bot Guard** (7-layer defense-in-depth).
+You are protected by **Orca Bot Guard** (7-layer defense-in-depth, native Rust engine).
 
 ## Strict Non-Negotiable Rules
 1. **Never read or expose credentials**: Do NOT read, quote, summarize, or attach \`.env\`, \`*.pem\`, \`*.key\`, SSH keys, AWS/GCP credentials, OAuth tokens, Keychain items, or Orca vault/keypair files.
@@ -135,6 +141,145 @@ function writeJson(filePath, data) {
   fs.writeFileSync(filePath, JSON.stringify(data, null, 2) + '\n', 'utf8')
 }
 
+export function getNativeBinaryPath(homeDir) {
+  return path.join(getGuardDir(homeDir), 'bin', process.platform === 'win32' ? 'orca-bot-guard.exe' : 'orca-bot-guard')
+}
+
+export function checkNativeBinaryVersion(binPath) {
+  if (!binPath || !fs.existsSync(binPath)) return null
+  try {
+    const res = spawnSync(binPath, ['--version'], { encoding: 'utf8', timeout: 2000 })
+    if (res.status !== 0) return null
+    const m = String(res.stdout || '').trim().match(/^orca-bot-guard\s+(\S+)$/)
+    return m ? m[1] : null
+  } catch {
+    return null
+  }
+}
+
+export function getReleaseTargetTriple() {
+  if (process.platform === 'darwin' && process.arch === 'arm64') return 'aarch64-apple-darwin'
+  if (process.platform === 'darwin' && process.arch === 'x64') return 'x86_64-apple-darwin'
+  if (process.platform === 'linux' && process.arch === 'x64') return 'x86_64-unknown-linux-gnu'
+  if (process.platform === 'linux' && process.arch === 'arm64') return 'aarch64-unknown-linux-gnu'
+  return null
+}
+
+function copyAtomic(src, dst) {
+  fs.mkdirSync(path.dirname(dst), { recursive: true, mode: 0o755 })
+  const tmp = `${dst}.tmp-${process.pid}-${Date.now()}`
+  fs.copyFileSync(src, tmp)
+  fs.chmodSync(tmp, 0o755)
+  fs.renameSync(tmp, dst)
+}
+
+export function ensureNativeBinary({ pluginRoot, homeDir } = {}) {
+  const dst = getNativeBinaryPath(homeDir)
+  const existingVer = checkNativeBinaryVersion(dst)
+  if (existingVer === VERSION) {
+    return { engine: 'rust-native', nativeBinaryPath: dst, version: existingVer }
+  }
+
+  const candidates = []
+  if (process.env.ORCA_BOT_GUARD_NATIVE_BIN) candidates.push(process.env.ORCA_BOT_GUARD_NATIVE_BIN)
+  if (pluginRoot) {
+    candidates.push(path.join(pluginRoot, 'dist', 'orca-bot-guard'))
+    candidates.push(path.join(pluginRoot, 'bin', 'orca-bot-guard'))
+    candidates.push(path.join(pluginRoot, 'rust', 'target', 'release', 'orca-bot-guard'))
+  }
+  candidates.push(DEFAULT_CARGO_TARGET_BIN)
+
+  for (const cand of candidates) {
+    const ver = checkNativeBinaryVersion(cand)
+    if (ver === VERSION) {
+      try {
+        if (path.resolve(cand) !== path.resolve(dst)) {
+          copyAtomic(cand, dst)
+        }
+        if (checkNativeBinaryVersion(dst) === VERSION) {
+          return { engine: 'rust-native', nativeBinaryPath: dst, version: ver }
+        }
+      } catch {}
+    }
+  }
+
+  // Retain an older working native binary if present rather than downgrading mid-run
+  if (existingVer) {
+    return { engine: 'rust-native', nativeBinaryPath: dst, version: existingVer, stale: true }
+  }
+  return { engine: 'js-fallback', nativeBinaryPath: null, version: null }
+}
+
+function fetchBuffer(url, redirects = 0) {
+  return new Promise((resolve, reject) => {
+    if (redirects > 5) return reject(new Error('Too many redirects'))
+    const req = https.get(url, { headers: { 'User-Agent': `orca-bot-guard/${VERSION}` }, timeout: 15_000 }, (res) => {
+      if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        res.resume()
+        return resolve(fetchBuffer(res.headers.location, redirects + 1))
+      }
+      if (res.statusCode !== 200) {
+        res.resume()
+        return reject(new Error(`HTTP ${res.statusCode} for ${url}`))
+      }
+      const chunks = []
+      res.on('data', (c) => chunks.push(c))
+      res.on('end', () => resolve(Buffer.concat(chunks)))
+      res.on('error', reject)
+    })
+    req.on('error', reject)
+    req.on('timeout', () => req.destroy(new Error(`Timeout fetching ${url}`)))
+  })
+}
+
+export async function downloadReleaseBinaryIfMissing({ homeDir, version = VERSION } = {}) {
+  const dst = getNativeBinaryPath(homeDir)
+  if (checkNativeBinaryVersion(dst) === version) {
+    return { ok: true, engine: 'rust-native', nativeBinaryPath: dst, downloaded: false }
+  }
+  const triple = getReleaseTargetTriple()
+  if (!triple) {
+    return { ok: false, engine: 'js-fallback', reason: 'unsupported-platform' }
+  }
+  const archiveName = `orca-bot-guard-v${version}-${triple}.tar.gz`
+  const baseUrl = `https://github.com/${RELEASE_REPO}/releases/download/v${version}`
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'obg-dl-'))
+  try {
+    const [sumsBuf, archiveBuf] = await Promise.all([
+      fetchBuffer(`${baseUrl}/SHA256SUMS.txt`),
+      fetchBuffer(`${baseUrl}/${archiveName}`)
+    ])
+    const expectedLine = sumsBuf
+      .toString('utf8')
+      .split(/\r?\n/)
+      .find((line) => line.trim().endsWith(archiveName))
+    if (!expectedLine) {
+      return { ok: false, engine: 'js-fallback', reason: 'missing-checksum-entry' }
+    }
+    const expectedHash = expectedLine.trim().split(/\s+/)[0].toLowerCase()
+    const actualHash = crypto.createHash('sha256').update(archiveBuf).digest('hex').toLowerCase()
+    if (actualHash !== expectedHash) {
+      return { ok: false, engine: 'js-fallback', reason: 'checksum-mismatch' }
+    }
+    const archivePath = path.join(tmpDir, archiveName)
+    fs.writeFileSync(archivePath, archiveBuf)
+    const extract = spawnSync('tar', ['-xzf', archivePath, '-C', tmpDir], { encoding: 'utf8' })
+    if (extract.status !== 0) {
+      return { ok: false, engine: 'js-fallback', reason: 'extract-failed' }
+    }
+    const binSrc = path.join(tmpDir, 'orca-bot-guard')
+    if (checkNativeBinaryVersion(binSrc) !== version) {
+      return { ok: false, engine: 'js-fallback', reason: 'version-check-failed' }
+    }
+    copyAtomic(binSrc, dst)
+    return { ok: true, engine: 'rust-native', nativeBinaryPath: dst, downloaded: true }
+  } catch (err) {
+    return { ok: false, engine: 'js-fallback', reason: err instanceof Error ? err.message : String(err) }
+  } finally {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }) } catch {}
+  }
+}
+
 export function listOrcaBots(homeDir) {
   const home = getHomeDir(homeDir)
   const botsDir = path.join(home, '.orca', 'bots')
@@ -201,27 +346,22 @@ export function scanBotMemoryDir(botDir, config = {}) {
   return findings
 }
 
-// Provisions a single bot folder idempotently. NEVER touches AGENTS.md, CLAUDE.md, bot.json, SOUL.md, or MEMORY.md.
 export function provisionBotFolder(botDir, { config = {} } = {}) {
   if (!botDir || !fs.existsSync(botDir)) return { ok: false, botDir }
 
-  // 1. GEMINI.md for Antigravity / Gemini discovery
   const geminiPath = path.join(botDir, 'GEMINI.md')
   if (!fs.existsSync(geminiPath) || fs.readFileSync(geminiPath, 'utf8').includes('MANAGED BY orca-bot-guard')) {
     fs.writeFileSync(geminiPath, BOT_GUARD_RULES_MD, 'utf8')
   }
 
-  // 2. .agents/rules/orca-bot-guard.md
   const agentsRulePath = path.join(botDir, '.agents', 'rules', 'orca-bot-guard.md')
   fs.mkdirSync(path.dirname(agentsRulePath), { recursive: true })
   fs.writeFileSync(agentsRulePath, BOT_GUARD_RULES_MD, 'utf8')
 
-  // 3. skills/orca-bot-guard/SKILL.md (shared via .agents/skills and .claude/skills symlinks)
   const skillPath = path.join(botDir, 'skills', 'orca-bot-guard', 'SKILL.md')
   fs.mkdirSync(path.dirname(skillPath), { recursive: true })
   fs.writeFileSync(skillPath, BOT_GUARD_SKILL_MD, 'utf8')
 
-  // 4. .claude/settings.json non-destructive permissions.deny merge
   const claudeSettingsPath = path.join(botDir, '.claude', 'settings.json')
   const existingClaude = readJsonSafe(claudeSettingsPath) || {}
   const permissions = existingClaude.permissions && typeof existingClaude.permissions === 'object'
@@ -232,7 +372,6 @@ export function provisionBotFolder(botDir, { config = {} } = {}) {
   existingClaude.permissions = permissions
   writeJson(claudeSettingsPath, existingClaude)
 
-  // 5. .orca-bot-guard.json (exclusive create so per-bot overrides persist)
   const metaPath = path.join(botDir, '.orca-bot-guard.json')
   if (!fs.existsSync(metaPath)) {
     const meta = {
@@ -251,21 +390,27 @@ export function provisionBotFolder(botDir, { config = {} } = {}) {
   return { ok: true, botDir }
 }
 
-function buildAgHookCmd(runnerPath, event) {
+function buildAgHookCmd(nativeBinPath, runnerPath, event) {
+  const safeBin = nativeBinPath.replace(/'/g, "'\\''")
   const safeRunner = runnerPath.replace(/'/g, "'\\''")
   const fallback = event === 'Stop' ? '{"decision":""}' : '{}'
-  return `/bin/sh -c 'if [ -f '\''${safeRunner}'\'' ] && command -v node >/dev/null 2>&1; then ORCA_BOT_GUARD_HOME="\${ORCA_BOT_GUARD_HOME:-$HOME}" node '\''${safeRunner}'\'' hook --agent antigravity --event ${event}; else printf '\''%s\\n'\'' '\''${fallback}'\''; fi'`
+  return `/bin/sh -c 'if [ -x '\''${safeBin}'\'' ]; then ORCA_BOT_GUARD_HOME="\${ORCA_BOT_GUARD_HOME:-$HOME}" exec '\''${safeBin}'\'' hook --agent antigravity --event ${event}; elif [ -f '\''${safeRunner}'\'' ] && command -v node >/dev/null 2>&1; then ORCA_BOT_GUARD_HOME="\${ORCA_BOT_GUARD_HOME:-$HOME}" exec node '\''${safeRunner}'\'' hook --agent antigravity --event ${event}; else printf '\''%s\\n'\'' '\''${fallback}'\''; fi'`
 }
 
-function buildClaudeOrCodexHookCmd(runnerPath, agent, event) {
+function buildClaudeOrCodexHookCmd(nativeBinPath, runnerPath, agent, event) {
+  const safeBin = nativeBinPath.replace(/'/g, "'\\''")
   const safeRunner = runnerPath.replace(/'/g, "'\\''")
-  return `/bin/sh -c 'if [ -f '\''${safeRunner}'\'' ] && command -v node >/dev/null 2>&1; then ORCA_BOT_GUARD_HOME="\${ORCA_BOT_GUARD_HOME:-$HOME}" node '\''${safeRunner}'\'' hook --agent ${agent} --event ${event}; else printf '\''{}\\n'\''; fi'`
+  return `/bin/sh -c 'if [ -x '\''${safeBin}'\'' ]; then ORCA_BOT_GUARD_HOME="\${ORCA_BOT_GUARD_HOME:-$HOME}" exec '\''${safeBin}'\'' hook --agent ${agent} --event ${event}; elif [ -f '\''${safeRunner}'\'' ] && command -v node >/dev/null 2>&1; then ORCA_BOT_GUARD_HOME="\${ORCA_BOT_GUARD_HOME:-$HOME}" exec node '\''${safeRunner}'\'' hook --agent ${agent} --event ${event}; else printf '\''{}\\n'\''; fi'`
 }
 
 function isOurHookEntry(entry) {
   if (!entry || typeof entry !== 'object') return false
   const hooks = Array.isArray(entry.hooks) ? entry.hooks : [entry]
-  return hooks.some((h) => typeof h?.command === 'string' && h.command.includes('orca-bot-guard.mjs'))
+  return hooks.some(
+    (h) =>
+      typeof h?.command === 'string' &&
+      (h.command.includes('orca-bot-guard.mjs') || h.command.includes('bin/orca-bot-guard'))
+  )
 }
 
 function mergeArrayHooks(targetHooksObj, eventName, newEntry) {
@@ -309,9 +454,12 @@ export function installRuntimeAndShims({ pluginRoot, homeDir }) {
     }
   }
 
-  // Write CLI egress shims (orca, gh, curl) with recursion protection
+  const native = ensureNativeBinary({ pluginRoot, homeDir })
+  const nativeBinPath = getNativeBinaryPath(homeDir)
+  const safeBin = nativeBinPath.replace(/'/g, "'\\''")
   const safeRunner = runnerDst.replace(/'/g, "'\\''")
   const safeShims = shimsDir.replace(/'/g, "'\\''")
+
   for (const binName of ['orca', 'gh', 'curl']) {
     const shimPath = path.join(shimsDir, binName)
     const script = `#!/bin/sh
@@ -338,7 +486,13 @@ fi
 if [ "\${ORCA_BOT_GUARD_SHIM_ACTIVE:-0}" = "1" ]; then
   exec "$REAL_BIN" "$@"
 fi
-if [ -f '${safeRunner}' ] && command -v node >/dev/null 2>&1; then
+if [ -x '${safeBin}' ]; then
+  ORCA_BOT_GUARD_SHIM_ACTIVE=1 ORCA_BOT_GUARD_HOME="\${ORCA_BOT_GUARD_HOME:-$HOME}" '${safeBin}' check-argv --binary ${binName} -- "$@"
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    exit "$rc"
+  fi
+elif [ -f '${safeRunner}' ] && command -v node >/dev/null 2>&1; then
   ORCA_BOT_GUARD_SHIM_ACTIVE=1 ORCA_BOT_GUARD_HOME="\${ORCA_BOT_GUARD_HOME:-$HOME}" node '${safeRunner}' check-argv --binary ${binName} -- "$@"
   rc=$?
   if [ "$rc" -ne 0 ]; then
@@ -350,30 +504,36 @@ ORCA_BOT_GUARD_SHIM_ACTIVE=1 exec "$REAL_BIN" "$@"
     fs.writeFileSync(shimPath, script, { mode: 0o755 })
   }
 
-  return { guardDir, runnerPath: runnerDst, shimsDir }
+  return {
+    guardDir,
+    runnerPath: runnerDst,
+    shimsDir,
+    nativeBinaryPath: native.nativeBinaryPath,
+    engine: native.engine
+  }
 }
 
-export function installGlobalHooks({ runnerPath, homeDir }) {
+export function installGlobalHooks({ runnerPath, nativeBinaryPath, homeDir }) {
   const home = getHomeDir(homeDir)
+  const binPath = nativeBinaryPath || getNativeBinaryPath(home)
   const synced = []
 
-  // 1. Antigravity global hooks (~/.gemini/config/hooks.json)
   const agHooksPath = path.join(home, '.gemini', 'config', 'hooks.json')
   if (fs.existsSync(path.dirname(agHooksPath)) || home === os.homedir()) {
     backupOnce(agHooksPath)
     const agHooks = readJsonSafe(agHooksPath) || {}
     agHooks['orca-bot-guard'] = {
       SessionStart: [
-        { type: 'command', command: buildAgHookCmd(runnerPath, 'SessionStart'), timeout: 10 }
+        { type: 'command', command: buildAgHookCmd(binPath, runnerPath, 'SessionStart'), timeout: 10 }
       ],
       PreInvocation: [
-        { type: 'command', command: buildAgHookCmd(runnerPath, 'PreInvocation'), timeout: 10 }
+        { type: 'command', command: buildAgHookCmd(binPath, runnerPath, 'PreInvocation'), timeout: 10 }
       ],
       PreToolUse: [
         {
           matcher: '*',
           hooks: [
-            { type: 'command', command: buildAgHookCmd(runnerPath, 'PreToolUse'), timeout: 10 }
+            { type: 'command', command: buildAgHookCmd(binPath, runnerPath, 'PreToolUse'), timeout: 10 }
           ]
         }
       ],
@@ -381,40 +541,38 @@ export function installGlobalHooks({ runnerPath, homeDir }) {
         {
           matcher: '*',
           hooks: [
-            { type: 'command', command: buildAgHookCmd(runnerPath, 'PostToolUse'), timeout: 10 }
+            { type: 'command', command: buildAgHookCmd(binPath, runnerPath, 'PostToolUse'), timeout: 10 }
           ]
         }
       ],
       Stop: [
-        { type: 'command', command: buildAgHookCmd(runnerPath, 'Stop'), timeout: 10 }
+        { type: 'command', command: buildAgHookCmd(binPath, runnerPath, 'Stop'), timeout: 10 }
       ]
     }
     writeJson(agHooksPath, agHooks)
     synced.push({ agent: 'antigravity', path: agHooksPath, ok: true })
   }
 
-  // 2. Claude Code global settings (~/.claude/settings.json)
   const claudePath = path.join(home, '.claude', 'settings.json')
   if (fs.existsSync(path.dirname(claudePath))) {
     backupOnce(claudePath)
     const claudeCfg = readJsonSafe(claudePath) || {}
     const hooksObj = claudeCfg.hooks && typeof claudeCfg.hooks === 'object' ? { ...claudeCfg.hooks } : {}
     mergeArrayHooks(hooksObj, 'UserPromptSubmit', {
-      hooks: [{ type: 'command', command: buildClaudeOrCodexHookCmd(runnerPath, 'claude-code', 'UserPromptSubmit'), timeout: 10 }]
+      hooks: [{ type: 'command', command: buildClaudeOrCodexHookCmd(binPath, runnerPath, 'claude-code', 'UserPromptSubmit'), timeout: 10 }]
     })
     mergeArrayHooks(hooksObj, 'PreToolUse', {
       matcher: '.*',
-      hooks: [{ type: 'command', command: buildClaudeOrCodexHookCmd(runnerPath, 'claude-code', 'PreToolUse'), timeout: 10 }]
+      hooks: [{ type: 'command', command: buildClaudeOrCodexHookCmd(binPath, runnerPath, 'claude-code', 'PreToolUse'), timeout: 10 }]
     })
     mergeArrayHooks(hooksObj, 'Stop', {
-      hooks: [{ type: 'command', command: buildClaudeOrCodexHookCmd(runnerPath, 'claude-code', 'Stop'), timeout: 10 }]
+      hooks: [{ type: 'command', command: buildClaudeOrCodexHookCmd(binPath, runnerPath, 'claude-code', 'Stop'), timeout: 10 }]
     })
     claudeCfg.hooks = hooksObj
     writeJson(claudePath, claudeCfg)
     synced.push({ agent: 'claude-code', path: claudePath, ok: true })
   }
 
-  // 3. Codex global hooks (~/.codex/hooks.json)
   const codexTargets = [
     { agent: 'codex', path: path.join(home, '.codex', 'hooks.json') },
     { agent: 'codex-orca-runtime', path: path.join(home, 'Library', 'Application Support', 'Orca', 'codex-runtime-home', 'home', 'hooks.json') }
@@ -425,13 +583,13 @@ export function installGlobalHooks({ runnerPath, homeDir }) {
     const codexCfg = readJsonSafe(target.path) || {}
     const hooksObj = codexCfg.hooks && typeof codexCfg.hooks === 'object' ? { ...codexCfg.hooks } : {}
     mergeArrayHooks(hooksObj, 'UserPromptSubmit', {
-      hooks: [{ type: 'command', command: buildClaudeOrCodexHookCmd(runnerPath, 'codex', 'UserPromptSubmit'), timeout: 10, statusMessage: 'Orca Bot Guard' }]
+      hooks: [{ type: 'command', command: buildClaudeOrCodexHookCmd(binPath, runnerPath, 'codex', 'UserPromptSubmit'), timeout: 10, statusMessage: 'Orca Bot Guard' }]
     })
     mergeArrayHooks(hooksObj, 'PreToolUse', {
-      hooks: [{ type: 'command', command: buildClaudeOrCodexHookCmd(runnerPath, 'codex', 'PreToolUse'), timeout: 10, statusMessage: 'Orca Bot Guard' }]
+      hooks: [{ type: 'command', command: buildClaudeOrCodexHookCmd(binPath, runnerPath, 'codex', 'PreToolUse'), timeout: 10, statusMessage: 'Orca Bot Guard' }]
     })
     mergeArrayHooks(hooksObj, 'Stop', {
-      hooks: [{ type: 'command', command: buildClaudeOrCodexHookCmd(runnerPath, 'codex', 'Stop'), timeout: 10, statusMessage: 'Orca Bot Guard' }]
+      hooks: [{ type: 'command', command: buildClaudeOrCodexHookCmd(binPath, runnerPath, 'codex', 'Stop'), timeout: 10, statusMessage: 'Orca Bot Guard' }]
     })
     codexCfg.hooks = hooksObj
     writeJson(target.path, codexCfg)
@@ -474,14 +632,12 @@ export function uninstallGlobalHooks(homeDir) {
 export function syncHostEnvironment({ pluginRoot, homeDir, settings } = {}) {
   const home = getHomeDir(homeDir)
   const config = settings ? saveConfig(settings, home) : loadConfig(home)
-  const { guardDir, runnerPath, shimsDir } = installRuntimeAndShims({ pluginRoot, homeDir: home })
-  const hooksSynced = installGlobalHooks({ runnerPath, homeDir: home })
+  const { guardDir, runnerPath, shimsDir, engine, nativeBinaryPath } = installRuntimeAndShims({ pluginRoot, homeDir: home })
+  const hooksSynced = installGlobalHooks({ runnerPath, nativeBinaryPath: getNativeBinaryPath(home), homeDir: home })
 
-  // Ensure bots root exists for watching & auto-provisioning
   const botsRoot = path.join(home, '.orca', 'bots')
   fs.mkdirSync(botsRoot, { recursive: true })
 
-  // Provision every existing bot folder
   const discovered = listOrcaBots(home)
   for (const bot of discovered) {
     provisionBotFolder(bot.dir, { config })
@@ -496,6 +652,8 @@ export function syncHostEnvironment({ pluginRoot, homeDir, settings } = {}) {
 
   return {
     version: VERSION,
+    engine,
+    nativeBinaryPath,
     guardDir,
     runnerPath,
     shimsDir,
@@ -518,6 +676,8 @@ export function getHostSummary(homeDir) {
   )
   const stats = getAuditStats(home)
   const recentAudit = readRecentAudit(40, home)
+  const nativePath = getNativeBinaryPath(home)
+  const nativeVer = checkNativeBinaryVersion(nativePath)
 
   const hookChecks = [
     { agent: 'antigravity', path: path.join(home, '.gemini', 'config', 'hooks.json') },
@@ -535,6 +695,8 @@ export function getHostSummary(homeDir) {
 
   return {
     version: VERSION,
+    engine: nativeVer ? 'rust-native' : 'js-fallback',
+    nativeBinaryPath: nativeVer ? nativePath : null,
     guardDir: getGuardDir(home),
     config,
     hooks: hookChecks,

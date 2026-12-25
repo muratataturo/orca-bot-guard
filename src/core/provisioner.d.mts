@@ -32,6 +32,8 @@ export interface HookStatus {
 
 export interface HostSummary {
   version: string
+  engine: 'rust-native' | 'js-fallback'
+  nativeBinaryPath: string | null
   guardDir: string
   config: GuardConfig
   hooks?: HookStatus[]
@@ -51,11 +53,16 @@ export declare function resolveBotContext(input?: {
   homeDir?: string
 }): BotContext
 
+export declare function getNativeBinaryPath(homeDir?: string): string
+export declare function checkNativeBinaryVersion(binPath?: string): string | null
+export declare function getReleaseTargetTriple(): string | null
+export declare function ensureNativeBinary(options?: { pluginRoot?: string; homeDir?: string }): { engine: 'rust-native' | 'js-fallback'; nativeBinaryPath: string | null; version: string | null; stale?: boolean }
+export declare function downloadReleaseBinaryIfMissing(options?: { homeDir?: string; version?: string }): Promise<{ ok: boolean; engine: 'rust-native' | 'js-fallback'; nativeBinaryPath?: string; downloaded?: boolean; reason?: string }>
 export declare function listOrcaBots(homeDir?: string): BotInfo[]
 export declare function scanBotMemoryDir(botDir: string, config?: Partial<GuardConfig>): MemoryFinding[]
 export declare function provisionBotFolder(botDir: string, options?: { config?: Partial<GuardConfig> }): { ok: boolean; botDir: string }
-export declare function installRuntimeAndShims(options: { pluginRoot?: string; homeDir?: string }): { guardDir: string; runnerPath: string; shimsDir: string }
-export declare function installGlobalHooks(options: { runnerPath: string; homeDir?: string }): HookStatus[]
+export declare function installRuntimeAndShims(options: { pluginRoot?: string; homeDir?: string }): { guardDir: string; runnerPath: string; shimsDir: string; nativeBinaryPath: string | null; engine: 'rust-native' | 'js-fallback' }
+export declare function installGlobalHooks(options: { runnerPath: string; nativeBinaryPath?: string; homeDir?: string }): HookStatus[]
 export declare function uninstallGlobalHooks(homeDir?: string): { removed: string[] }
 export declare function syncHostEnvironment(options?: { pluginRoot?: string; homeDir?: string; settings?: Partial<GuardConfig> }): HostSummary
 export declare function getHostSummary(homeDir?: string): HostSummary

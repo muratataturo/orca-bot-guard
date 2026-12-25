@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(__dirname, '..')
+const CARGO_TARGET_DIR = process.env.CARGO_TARGET_DIR || '/tmp/orca-bot-guard-cargo-target'
 
 const version = process.argv[2]
 if (!version || !/^\d+\.\d+\.\d+$/.test(version)) {
@@ -29,16 +30,41 @@ fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n', 'utf8')
 const verPath = path.join(ROOT, 'src', 'core', 'version.mjs')
 fs.writeFileSync(verPath, `export const VERSION = '${version}'\n`, 'utf8')
 
-// 4. Validate and run tests
-execFileSync(process.execPath, ['--test', 'test/defense-in-depth.test.mjs'], { cwd: ROOT, stdio: 'inherit' })
+// 4. Update rust/Cargo.toml version lockstep
+const cargoPath = path.join(ROOT, 'rust', 'Cargo.toml')
+const cargoTxt = fs.readFileSync(cargoPath, 'utf8')
+fs.writeFileSync(
+  cargoPath,
+  cargoTxt.replace(/^version\s*=\s*"[^"]+"/m, `version = "${version}"`),
+  'utf8'
+)
+
+// 5. Build & verify Rust + Node + Orca plugin checks
+execFileSync('cargo', ['test', '--manifest-path', 'rust/Cargo.toml'], {
+  cwd: ROOT,
+  env: { ...process.env, CARGO_TARGET_DIR },
+  stdio: 'inherit'
+})
+execFileSync('cargo', ['build', '--release', '--manifest-path', 'rust/Cargo.toml'], {
+  cwd: ROOT,
+  env: { ...process.env, CARGO_TARGET_DIR },
+  stdio: 'inherit'
+})
+execFileSync(process.execPath, ['--test', 'test/defense-in-depth.test.mjs', 'test/rust-parity.test.mjs'], {
+  cwd: ROOT,
+  stdio: 'inherit'
+})
 execFileSync('orca', ['plugin', 'validate', '.', '--json'], { cwd: ROOT, stdio: 'inherit' })
 execFileSync('orca', ['plugin', 'test', '.', '--json'], { cwd: ROOT, stdio: 'inherit' })
 execFileSync('orca', ['plugin', 'check', '.', '--json'], { cwd: ROOT, stdio: 'inherit' })
 
-console.log(`Updated version lockstep to ${version} and verified all checks.`)
+console.log(`Updated version lockstep to ${version} and verified Rust + Node + Orca plugin checks.`)
 
 if (doTag) {
-  execFileSync('git', ['add', 'orca-plugin.json', 'package.json', 'src/core/version.mjs'], { cwd: ROOT, stdio: 'inherit' })
+  execFileSync('git', ['add', 'orca-plugin.json', 'package.json', 'src/core/version.mjs', 'rust/Cargo.toml'], {
+    cwd: ROOT,
+    stdio: 'inherit'
+  })
   execFileSync('git', ['commit', '-m', `chore: release v${version}`], { cwd: ROOT, stdio: 'inherit' })
   execFileSync('git', ['tag', '-a', `v${version}`, '-m', `v${version}`], { cwd: ROOT, stdio: 'inherit' })
   console.log(`Created commit and tag v${version}. Push with: git push origin main v${version}`)
