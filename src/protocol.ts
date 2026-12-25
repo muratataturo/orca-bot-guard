@@ -1,4 +1,4 @@
-import type { HostSummary } from './core/provisioner.mjs'
+import type { HostSummary, UninstallResult } from './core/provisioner.mjs'
 import type { GuardFinding } from './core/detector.mjs'
 
 export interface TestScanResult {
@@ -16,6 +16,11 @@ export interface ClearLockdownsResult {
   state: HostSummary
 }
 
+export interface DisableHostResult {
+  uninstall: UninstallResult
+  state: HostSummary
+}
+
 declare module 'orca' {
   interface PluginRequests {
     'guard.getState': {
@@ -25,6 +30,14 @@ declare module 'orca' {
     'guard.syncNow': {
       input?: Record<string, never>
       output: HostSummary
+    }
+    'guard.enableHostIntegration': {
+      input?: Record<string, never>
+      output: HostSummary
+    }
+    'guard.uninstallHostIntegration': {
+      input?: { preserveAudit?: boolean }
+      output: DisableHostResult
     }
     'guard.scanMemory': {
       input?: Record<string, never>

@@ -6,7 +6,9 @@ mod transcript;
 
 use command_guard::{evaluate_argv, evaluate_command};
 use detector::{check_sensitive_path, is_bot_memory_path, scan_secrets_and_pii};
-use provisioner::{list_orca_bots, provision_bot_folder, resolve_bot_context, VERSION};
+use provisioner::{
+    list_orca_bots, provision_bot_folder, resolve_bot_context, uninstall_host_integration, VERSION,
+};
 use serde_json::{json, Value};
 use state_audit::{
     append_audit, clear_all_lockdowns, get_audit_stats, get_guard_dir, get_home_dir, load_config,
@@ -279,8 +281,8 @@ fn handle_hook(args: &[String]) {
         return;
     }
 
-    // Lazy-provision any newly created bot folder on Turn 1, ms 0
-    if bot_ctx.is_bot {
+    // Lazy-provision any newly created bot folder on Turn 1 ONLY when user opted into host integration
+    if cfg.host_integration_enabled && bot_ctx.is_bot {
         if let Some(ref bdir) = bot_ctx.bot_dir {
             if bdir.exists() && !bdir.join(".orca-bot-guard.json").exists() {
                 provision_bot_folder(bdir, &cfg);
@@ -704,7 +706,8 @@ fn handle_check_argv(args: &[String]) {
     let cwd_str = cwd.to_string_lossy().to_string();
     let bot_ctx = resolve_bot_context(&cwd_str, &[], &home_dir);
 
-    let forced = std::env::var("ORCA_BOT_GUARD").ok().as_deref() == Some("1");
+    let forced = std::env::var("BOT_GUARD_ACTIVE").ok().as_deref() == Some("1")
+        || std::env::var("ORCA_BOT_GUARD").ok().as_deref() == Some("1");
     if cfg.scope == "bots-only" && !bot_ctx.is_bot && !forced {
         return;
     }
@@ -810,6 +813,10 @@ fn main() {
         "reset-lockdowns" => {
             let cleared = clear_all_lockdowns(&get_home_dir());
             emit_json(&json!({ "cleared": cleared }));
+        }
+        "uninstall" | "uninstall-hooks" => {
+            let preserve = args[1..].iter().any(|a| a == "--preserve-audit");
+            emit_json(&uninstall_host_integration(&get_home_dir(), preserve));
         }
         "status" => {
             let home_dir = get_home_dir();

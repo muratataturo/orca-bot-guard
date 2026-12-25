@@ -1,4 +1,5 @@
 export interface GuardConfig {
+  hostIntegrationEnabled: boolean
   mode: 'enforce' | 'audit-only'
   scope: 'bots-only' | 'all-workspaces'
   piiStrictness: 'strict' | 'standard'

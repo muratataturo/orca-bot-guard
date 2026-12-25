@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "bot-guard",
   "name": "Bot Guard — DLP & PII Defense",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Multi-layer confidential data (DLP) and personal information (PII) defense-in-depth for all current and future Orca bots (native Rust engine).",
   "author": {
     "name": "muratataturo",
@@ -47,7 +47,11 @@
     "commands": [
       {
         "id": "botGuard.syncNow",
-        "title": "Bot Guard: Sync & Provision All Orca Bots"
+        "title": "Bot Guard: Enable & Sync Host Integration (Opt-In)"
+      },
+      {
+        "id": "botGuard.uninstallHostIntegration",
+        "title": "Bot Guard: Disable & Remove Host Hooks, Shims & Bot Files"
       },
       {
         "id": "botGuard.scanMemory",
@@ -81,6 +85,20 @@
       }
     ],
     "settings": [
+      {
+        "key": "enableHostIntegration",
+        "title": "Enable Host Integration (Opt-In)",
+        "description": "Write multi-agent global hooks (~/.gemini/config/hooks.json, ~/.claude/settings.json, ~/.codex/hooks.json, Orca codex-runtime-home), CLI shims (~/.orca/bot-guard/shims), and per-bot guard files under ~/.orca/bots/*. Off by default; disabling removes all managed host files.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "enableNativeBinaryDownload",
+        "title": "Allow Native Rust Binary Download (Opt-In)",
+        "description": "When Host Integration is enabled, download the SHA-256-verified native Rust binary from GitHub Releases if not already present locally.",
+        "type": "boolean",
+        "default": false
+      },
       {
         "key": "mode",
         "title": "Protection mode",

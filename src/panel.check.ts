@@ -1,11 +1,23 @@
 import { defineCheck } from 'orca/testing'
 
+const disclosure = [
+  '~/.gemini/config/hooks.json (merges orca-bot-guard hooks)',
+  '~/.claude/settings.json (merges orca-bot-guard hooks)',
+  '~/.codex/hooks.json (merges orca-bot-guard hooks)',
+  '~/Library/Application Support/Orca/codex-runtime-home/home/hooks.json (if present)',
+  '~/.orca/bots/<bot>/{GEMINI.md, .agents/rules/orca-bot-guard.md, skills/orca-bot-guard/SKILL.md, .claude/settings.json, .orca-bot-guard.json}',
+  '~/.orca/bot-guard/{bin, shims/{orca,gh,curl}, config.json, audit.jsonl, state}'
+]
+
 const baseSummary = {
-  version: '0.2.0',
+  version: '0.3.0',
   engine: 'rust-native' as const,
   nativeBinaryPath: '/tmp/.orca/bot-guard/bin/orca-bot-guard',
+  hostIntegrationInstalled: true,
+  targetPathsDisclosure: disclosure,
   guardDir: '/tmp/.orca/bot-guard',
   config: {
+    hostIntegrationEnabled: true,
     mode: 'enforce' as const,
     scope: 'bots-only' as const,
     piiStrictness: 'strict' as const,
@@ -35,6 +47,17 @@ const baseSummary = {
 
 export default defineCheck({
   default: {
+    requests: {
+      'guard.getState': () => ({
+        ...baseSummary,
+        hostIntegrationInstalled: false,
+        config: { ...baseSummary.config, hostIntegrationEnabled: false },
+        hooks: baseSummary.hooks.map((h) => ({ ...h, installed: false })),
+        bots: baseSummary.bots.map((b) => ({ ...b, provisioned: false }))
+      })
+    }
+  },
+  hostEnabled: {
     requests: {
       'guard.getState': () => baseSummary
     }

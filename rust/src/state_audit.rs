@@ -12,6 +12,8 @@ use std::os::unix::fs::PermissionsExt;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GuardConfig {
+    #[serde(default, rename = "hostIntegrationEnabled")]
+    pub host_integration_enabled: bool,
     #[serde(default = "default_mode")]
     pub mode: String,
     #[serde(default = "default_scope")]
@@ -43,6 +45,7 @@ fn default_threshold() -> u32 {
 impl Default for GuardConfig {
     fn default() -> Self {
         Self {
+            host_integration_enabled: false,
             mode: default_mode(),
             scope: default_scope(),
             pii_strictness: default_strictness(),

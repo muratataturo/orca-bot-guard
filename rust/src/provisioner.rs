@@ -210,6 +210,7 @@ pub fn provision_bot_folder(bot_dir: &Path, cfg: &GuardConfig) {
 
     // 4. .claude/settings.json non-destructive permissions.deny merge
     let claude_path = bot_dir.join(".claude").join("settings.json");
+    let claude_existed_before = claude_path.exists();
     if let Some(p) = claude_path.parent() {
         let _ = fs::create_dir_all(p);
     }
@@ -237,9 +238,11 @@ pub fn provision_bot_folder(bot_dir: &Path, cfg: &GuardConfig) {
             }
         }
     }
+    let mut added_deny: Vec<String> = Vec::new();
     for pat in CLAUDE_DENY_PATTERNS {
         if deny_set.insert((*pat).to_string()) {
             deny_list.push(json!(*pat));
+            added_deny.push((*pat).to_string());
         }
     }
     perms_obj.insert("deny".to_string(), Value::Array(deny_list));
@@ -251,15 +254,241 @@ pub fn provision_bot_folder(bot_dir: &Path, cfg: &GuardConfig) {
     let meta_path = bot_dir.join(".orca-bot-guard.json");
     if let Ok(mut f) = OpenOptions::new().write(true).create_new(true).open(&meta_path) {
         let meta = json!({
-            "schemaVersion": 1,
+            "schemaVersion": 2,
             "managedBy": "orca-bot-guard",
             "version": VERSION,
             "engine": "rust-native",
             "mode": cfg.mode,
-            "piiStrictness": cfg.pii_strictness
+            "piiStrictness": cfg.pii_strictness,
+            "createdClaudeSettings": !claude_existed_before,
+            "addedClaudeDenyPatterns": added_deny
         });
         let _ = writeln!(f, "{}", serde_json::to_string_pretty(&meta).unwrap_or_default());
     }
+}
+
+fn remove_dir_if_empty(dir: &Path) {
+    if let Ok(mut rd) = fs::read_dir(dir) {
+        if rd.next().is_none() {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+}
+
+fn is_our_hook_entry(entry: &Value) -> bool {
+    let matches_cmd = |h: &Value| {
+        h.get("command")
+            .and_then(Value::as_str)
+            .map(|c| c.contains("orca-bot-guard.mjs") || c.contains("bin/orca-bot-guard"))
+            .unwrap_or(false)
+    };
+    if let Some(arr) = entry.get("hooks").and_then(Value::as_array) {
+        arr.iter().any(matches_cmd)
+    } else {
+        matches_cmd(entry)
+    }
+}
+
+pub fn uninstall_host_integration(home_dir: &Path, preserve_audit: bool) -> Value {
+    let mut removed_hooks: Vec<String> = Vec::new();
+
+    // 1. Antigravity global hooks
+    let ag_path = home_dir.join(".gemini").join("config").join("hooks.json");
+    if let Ok(raw) = fs::read_to_string(&ag_path) {
+        if let Ok(mut v) = serde_json::from_str::<Value>(&raw) {
+            if let Some(obj) = v.as_object_mut() {
+                if obj.remove("orca-bot-guard").is_some() {
+                    if let Ok(txt) = serde_json::to_string_pretty(&v) {
+                        let _ = fs::write(&ag_path, format!("{}\n", txt));
+                        removed_hooks.push(ag_path.to_string_lossy().to_string());
+                    }
+                }
+            }
+        }
+    }
+    let _ = fs::remove_file(format!("{}.bak-orca-bot-guard", ag_path.to_string_lossy()));
+
+    // 2. Claude Code & Codex global hooks
+    for p in [
+        home_dir.join(".claude").join("settings.json"),
+        home_dir.join(".codex").join("hooks.json"),
+        home_dir
+            .join("Library")
+            .join("Application Support")
+            .join("Orca")
+            .join("codex-runtime-home")
+            .join("home")
+            .join("hooks.json"),
+    ] {
+        if let Ok(raw) = fs::read_to_string(&p) {
+            if let Ok(mut v) = serde_json::from_str::<Value>(&raw) {
+                let mut changed = false;
+                if let Some(root) = v.as_object_mut() {
+                    let mut drop_hooks = false;
+                    if let Some(hooks) = root.get_mut("hooks").and_then(Value::as_object_mut) {
+                        let keys: Vec<String> = hooks.keys().cloned().collect();
+                        for k in keys {
+                            if let Some(arr) = hooks.get_mut(&k).and_then(Value::as_array_mut) {
+                                let before = arr.len();
+                                arr.retain(|e| !is_our_hook_entry(e));
+                                if arr.len() != before {
+                                    changed = true;
+                                }
+                                if arr.is_empty() {
+                                    hooks.remove(&k);
+                                }
+                            }
+                        }
+                        if hooks.is_empty() {
+                            drop_hooks = true;
+                        }
+                    }
+                    if drop_hooks && changed {
+                        root.remove("hooks");
+                    }
+                }
+                if changed {
+                    if let Ok(txt) = serde_json::to_string_pretty(&v) {
+                        let _ = fs::write(&p, format!("{}\n", txt));
+                        removed_hooks.push(p.to_string_lossy().to_string());
+                    }
+                }
+            }
+        }
+        let _ = fs::remove_file(format!("{}.bak-orca-bot-guard", p.to_string_lossy()));
+    }
+
+    // 3. Clean managed files in every ~/.orca/bots/* directory
+    let mut cleaned_bots: Vec<Value> = Vec::new();
+    if let Ok(rd) = fs::read_dir(home_dir.join(".orca").join("bots")) {
+        for entry in rd.flatten() {
+            let bot_dir = entry.path();
+            if !bot_dir.is_dir() {
+                continue;
+            }
+            let mut removed: Vec<String> = Vec::new();
+            let meta_path = bot_dir.join(".orca-bot-guard.json");
+            let meta: Option<Value> = fs::read_to_string(&meta_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok());
+            let deny_to_remove: HashSet<String> = meta
+                .as_ref()
+                .and_then(|m| m.get("addedClaudeDenyPatterns"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_else(|| {
+                    CLAUDE_DENY_PATTERNS.iter().map(|s| (*s).to_string()).collect()
+                });
+            let created_claude = meta
+                .as_ref()
+                .and_then(|m| m.get("createdClaudeSettings"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+
+            let gemini = bot_dir.join("GEMINI.md");
+            if let Ok(txt) = fs::read_to_string(&gemini) {
+                if txt.contains("MANAGED BY orca-bot-guard") && fs::remove_file(&gemini).is_ok() {
+                    removed.push(gemini.to_string_lossy().to_string());
+                }
+            }
+            let rule_file = bot_dir.join(".agents").join("rules").join("orca-bot-guard.md");
+            if rule_file.exists() && fs::remove_file(&rule_file).is_ok() {
+                removed.push(rule_file.to_string_lossy().to_string());
+                remove_dir_if_empty(&bot_dir.join(".agents").join("rules"));
+                remove_dir_if_empty(&bot_dir.join(".agents"));
+            }
+            let skill_dir = bot_dir.join("skills").join("orca-bot-guard");
+            if skill_dir.exists() && fs::remove_dir_all(&skill_dir).is_ok() {
+                removed.push(skill_dir.to_string_lossy().to_string());
+                remove_dir_if_empty(&bot_dir.join("skills"));
+            }
+            let claude_path = bot_dir.join(".claude").join("settings.json");
+            if let Ok(raw) = fs::read_to_string(&claude_path) {
+                if let Ok(mut v) = serde_json::from_str::<Value>(&raw) {
+                    let mut changed = false;
+                    if let Some(root) = v.as_object_mut() {
+                        let mut drop_perms = false;
+                        if let Some(perms) = root.get_mut("permissions").and_then(Value::as_object_mut) {
+                            if let Some(arr) = perms.get_mut("deny").and_then(Value::as_array_mut) {
+                                let before = arr.len();
+                                arr.retain(|x| {
+                                    x.as_str()
+                                        .map(|s| !deny_to_remove.contains(s))
+                                        .unwrap_or(true)
+                                });
+                                if arr.len() != before {
+                                    changed = true;
+                                }
+                                if arr.is_empty() {
+                                    perms.remove("deny");
+                                }
+                            }
+                            if perms.is_empty() {
+                                drop_perms = true;
+                            }
+                        }
+                        if drop_perms && changed {
+                            root.remove("permissions");
+                        }
+                    }
+                    if changed {
+                        let is_empty = v.as_object().map(|o| o.is_empty()).unwrap_or(false);
+                        if is_empty && created_claude {
+                            let _ = fs::remove_file(&claude_path);
+                            removed.push(claude_path.to_string_lossy().to_string());
+                            remove_dir_if_empty(&bot_dir.join(".claude"));
+                        } else if let Ok(txt) = serde_json::to_string_pretty(&v) {
+                            let _ = fs::write(&claude_path, format!("{}\n", txt));
+                            removed.push(format!("{}#permissions.deny", claude_path.to_string_lossy()));
+                        }
+                    }
+                }
+            }
+            if meta_path.exists() && fs::remove_file(&meta_path).is_ok() {
+                removed.push(meta_path.to_string_lossy().to_string());
+            }
+            if !removed.is_empty() {
+                cleaned_bots.push(json!({
+                    "botName": entry.file_name().to_string_lossy(),
+                    "dir": bot_dir.to_string_lossy(),
+                    "removed": removed
+                }));
+            }
+        }
+    }
+
+    // 4. Remove ~/.orca/bot-guard/ shims & runtime
+    let guard_dir = home_dir.join(".orca").join("bot-guard");
+    let shims_dir = guard_dir.join("shims");
+    let removed_shims = shims_dir.exists() && fs::remove_dir_all(&shims_dir).is_ok();
+    let mut removed_runtime = false;
+    if guard_dir.exists() {
+        if !preserve_audit {
+            removed_runtime = fs::remove_dir_all(&guard_dir).is_ok();
+        } else {
+            for sub in ["bin", "src", "state", "config.json"] {
+                let target = guard_dir.join(sub);
+                if target.is_dir() {
+                    let _ = fs::remove_dir_all(target);
+                } else if target.exists() {
+                    let _ = fs::remove_file(target);
+                }
+            }
+        }
+    }
+
+    json!({
+        "ok": true,
+        "removedHooks": removed_hooks,
+        "cleanedBots": cleaned_bots,
+        "removedShims": removed_shims,
+        "removedRuntimeDir": removed_runtime
+    })
 }
 
 pub fn scan_bot_memory_dir(bot_dir: &Path, cfg: &GuardConfig) -> Vec<MemoryFinding> {

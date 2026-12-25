@@ -1,6 +1,6 @@
 [package]
 name = "orca-bot-guard"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 description = "Native Rust 7-layer DLP & PII defense-in-depth engine for Orca bots."

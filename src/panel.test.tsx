@@ -6,11 +6,17 @@ function assert(cond: unknown, msg: string): void {
 }
 
 const sampleSummary = {
-  version: '0.2.0',
+  version: '0.3.0',
   engine: 'rust-native' as const,
   nativeBinaryPath: '/tmp/.orca/bot-guard/bin/orca-bot-guard',
+  hostIntegrationInstalled: true,
+  targetPathsDisclosure: [
+    '~/.gemini/config/hooks.json (merges orca-bot-guard hooks)',
+    '~/.orca/bot-guard/{bin, shims/{orca,gh,curl}, config.json, audit.jsonl, state}'
+  ],
   guardDir: '/tmp/.orca/bot-guard',
   config: {
+    hostIntegrationEnabled: true,
     mode: 'enforce' as const,
     scope: 'bots-only' as const,
     piiStrictness: 'strict' as const,

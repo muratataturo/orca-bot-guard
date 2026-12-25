@@ -2,6 +2,30 @@
 
 All notable changes to `orca-bot-guard` will be documented in this file.
 
+## [0.3.0] - 2026-12-25
+
+### Changed (Addresses Orca Community Plugin Directory Review #1)
+- **Strict opt-in for all external host writes and downloads**:
+  - Added `enableHostIntegration` (default: `false`) and `enableNativeBinaryDownload` (default: `false`) in `orca-plugin.json`.
+  - Default `activate()` makes **zero writes** outside Orca (`~/.gemini/config/hooks.json`, `~/.claude/settings.json`, `~/.codex/hooks.json`, `codex-runtime-home/home/hooks.json`, `~/.orca/bots/*`, and `~/.orca/bot-guard/*` are untouched until the user explicitly enables Host Integration in the panel, command palette, Settings, or via CLI `sync`).
+  - Worker-side audit events are stored in `orca.storage` (`storage:own`) while host integration is off.
+  - Lazy Turn-1 bot provisioning in `bin/orca-bot-guard.mjs` and the Rust engine now runs only when `hostIntegrationEnabled` is `true`.
+- **Consistent `bots-only` scoping across all worker hooks**:
+  - `terminal.send` and `agent.prompt.before` now enforce `scope === "bots-only"` using cached bot terminal/workspace mapping from `workspace.list` + `terminal.list`.
+  - `agent.launch.before` now only sets `ORCA_BOT_GUARD=1` and prepends `~/.orca/bot-guard/shims` to `PATH` when `enableHostIntegration` is `true` AND the target workspace is an Orca bot (or `scope === "all-workspaces"`).
+
+### Added
+- **Complete uninstall / cleanup action** across UI, command palette, Settings toggle, and CLI:
+  - Panel: **"Host Integration (Opt-In)"** card disclosing exact paths modified, with **Enable Host Integration** and **Disable & Remove Host Files** actions.
+  - Command Palette: `botGuard.uninstallHostIntegration`.
+  - CLI: `orca-bot-guard uninstall` (JS & Rust; `uninstall-hooks` also runs full cleanup unless `--hooks-only` is passed).
+  - Marker tracking (`schemaVersion: 2` in `.orca-bot-guard.json`) records `createdClaudeSettings` and `addedClaudeDenyPatterns` so uninstall removes only Bot Guard–owned hooks, managed files, shims, and `permissions.deny` rules without touching unrelated user entries.
+
+### Fixed
+- `agent.launch.before`: switched injected marker env var from reserved `ORCA_BOT_GUARD` to `BOT_GUARD_ACTIVE` so Orca's strict `ORCA_*` env validator accepts the shim `PATH` update.
+- `worker.ts`: omit `wouldDecision` when unset so `orca.storage.set` always receives strict JSON with zero `invalid_params` refusals.
+- `.github/workflows/release.yml`: pass `--repo "${GITHUB_REPOSITORY}"` explicitly to `gh release` commands in the `publish` job (which runs without a `.git` checkout).
+
 ## [0.2.0] - 2026-12-25
 
 ### Added

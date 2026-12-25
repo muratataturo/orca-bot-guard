@@ -30,10 +30,20 @@ export interface HookStatus {
   ok?: boolean
 }
 
+export interface UninstallResult {
+  ok: boolean
+  removedHooks: string[]
+  cleanedBots: Array<{ botName: string; dir: string; removed: string[] }>
+  removedShims: boolean
+  removedRuntimeDir: boolean
+}
+
 export interface HostSummary {
   version: string
   engine: 'rust-native' | 'js-fallback'
   nativeBinaryPath: string | null
+  hostIntegrationInstalled: boolean
+  targetPathsDisclosure: string[]
   guardDir: string
   config: GuardConfig
   hooks?: HookStatus[]
@@ -46,6 +56,7 @@ export interface HostSummary {
   checkedAt?: number
 }
 
+export declare const HOST_TARGET_PATHS_DISCLOSURE: string[]
 export declare function resolveBotContext(input?: {
   cwd?: string
   workspacePaths?: string[]
@@ -61,8 +72,10 @@ export declare function downloadReleaseBinaryIfMissing(options?: { homeDir?: str
 export declare function listOrcaBots(homeDir?: string): BotInfo[]
 export declare function scanBotMemoryDir(botDir: string, config?: Partial<GuardConfig>): MemoryFinding[]
 export declare function provisionBotFolder(botDir: string, options?: { config?: Partial<GuardConfig> }): { ok: boolean; botDir: string }
+export declare function cleanBotFolder(botDir: string): { cleaned: boolean; removed: string[] }
 export declare function installRuntimeAndShims(options: { pluginRoot?: string; homeDir?: string }): { guardDir: string; runnerPath: string; shimsDir: string; nativeBinaryPath: string | null; engine: 'rust-native' | 'js-fallback' }
 export declare function installGlobalHooks(options: { runnerPath: string; nativeBinaryPath?: string; homeDir?: string }): HookStatus[]
 export declare function uninstallGlobalHooks(homeDir?: string): { removed: string[] }
+export declare function uninstallHostIntegration(options?: { homeDir?: string; preserveAudit?: boolean }): UninstallResult
 export declare function syncHostEnvironment(options?: { pluginRoot?: string; homeDir?: string; settings?: Partial<GuardConfig> }): HostSummary
 export declare function getHostSummary(homeDir?: string): HostSummary

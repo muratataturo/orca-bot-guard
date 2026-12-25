@@ -196,7 +196,10 @@ test('Rust hook enforces all 7 layers: symlink, deep file scan, Stop gate, lockd
     })
     assert.equal(stopCc.decision, 'block')
 
-    // Lazy auto-provision future bot on Turn 1
+    // Lazy auto-provision future bot on Turn 1 when hostIntegrationEnabled=true
+    const cfgDir = path.join(home, '.orca', 'bot-guard')
+    fs.mkdirSync(cfgDir, { recursive: true })
+    fs.writeFileSync(path.join(cfgDir, 'config.json'), JSON.stringify({ hostIntegrationEnabled: true, mode: 'enforce', scope: 'bots-only' }))
     const futureDir = path.join(home, '.orca', 'bots', 'future-rust-bot')
     fs.mkdirSync(futureDir, { recursive: true })
     fs.writeFileSync(path.join(futureDir, 'bot.json'), JSON.stringify({ id: 'frb', name: 'future-rust-bot', agent: 'claude' }))
@@ -220,6 +223,14 @@ test('Rust hook enforces all 7 layers: symlink, deep file scan, Stop gate, lockd
       homeDir: home
     })
     assert.equal(summary.engine, 'rust-native')
+
+    // Rust CLI uninstall cleans up hooks, shims, runtime, and bot files
+    const unRes = runRust(['uninstall'], { home })
+    assert.equal(unRes.status, 0, unRes.stderr)
+    assert.equal(JSON.parse(unRes.stdout).ok, true)
+    assert.equal(fs.existsSync(path.join(home, '.orca', 'bot-guard')), false)
+    assert.equal(fs.existsSync(path.join(futureDir, 'GEMINI.md')), false)
+    assert.equal(fs.existsSync(path.join(futureDir, '.orca-bot-guard.json')), false)
   } finally {
     fs.rmSync(home, { recursive: true, force: true })
   }

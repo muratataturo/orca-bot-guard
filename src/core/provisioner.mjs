@@ -19,6 +19,15 @@ import { VERSION } from './version.mjs'
 const RELEASE_REPO = 'muratataturo/orca-bot-guard'
 const DEFAULT_CARGO_TARGET_BIN = '/tmp/orca-bot-guard-cargo-target/release/orca-bot-guard'
 
+export const HOST_TARGET_PATHS_DISCLOSURE = [
+  '~/.gemini/config/hooks.json (merges orca-bot-guard hooks)',
+  '~/.claude/settings.json (merges orca-bot-guard hooks)',
+  '~/.codex/hooks.json (merges orca-bot-guard hooks)',
+  '~/Library/Application Support/Orca/codex-runtime-home/home/hooks.json (if present)',
+  '~/.orca/bots/<bot>/{GEMINI.md, .agents/rules/orca-bot-guard.md, skills/orca-bot-guard/SKILL.md, .claude/settings.json, .orca-bot-guard.json}',
+  '~/.orca/bot-guard/{bin, shims/{orca,gh,curl}, config.json, audit.jsonl, state}'
+]
+
 const CLAUDE_DENY_PATTERNS = [
   'Read(**/.env)',
   'Read(**/.env.*)',
@@ -363,31 +372,143 @@ export function provisionBotFolder(botDir, { config = {} } = {}) {
   fs.writeFileSync(skillPath, BOT_GUARD_SKILL_MD, 'utf8')
 
   const claudeSettingsPath = path.join(botDir, '.claude', 'settings.json')
+  const claudeExistedBefore = fs.existsSync(claudeSettingsPath)
   const existingClaude = readJsonSafe(claudeSettingsPath) || {}
   const permissions = existingClaude.permissions && typeof existingClaude.permissions === 'object'
     ? { ...existingClaude.permissions }
     : {}
   const existingDeny = Array.isArray(permissions.deny) ? permissions.deny : []
+  const existingDenySet = new Set(existingDeny)
+  const newlyAddedDeny = CLAUDE_DENY_PATTERNS.filter((p) => !existingDenySet.has(p))
   permissions.deny = [...new Set([...existingDeny, ...CLAUDE_DENY_PATTERNS])]
   existingClaude.permissions = permissions
   writeJson(claudeSettingsPath, existingClaude)
 
   const metaPath = path.join(botDir, '.orca-bot-guard.json')
-  if (!fs.existsSync(metaPath)) {
+  const existingMeta = readJsonSafe(metaPath)
+  if (!existingMeta) {
     const meta = {
-      schemaVersion: 1,
+      schemaVersion: 2,
       managedBy: 'orca-bot-guard',
       version: VERSION,
       mode: config.mode || 'enforce',
       piiStrictness: config.piiStrictness || 'strict',
+      createdClaudeSettings: !claudeExistedBefore,
+      addedClaudeDenyPatterns: newlyAddedDeny,
       provisionedAt: new Date().toISOString()
     }
     try {
       fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2) + '\n', { flag: 'wx' })
     } catch {}
+  } else if (existingMeta.schemaVersion !== 2) {
+    // Upgrade v1 marker in place without losing prior tracking
+    const upgraded = {
+      ...existingMeta,
+      schemaVersion: 2,
+      version: VERSION,
+      createdClaudeSettings: existingMeta.createdClaudeSettings ?? false,
+      addedClaudeDenyPatterns: Array.isArray(existingMeta.addedClaudeDenyPatterns)
+        ? existingMeta.addedClaudeDenyPatterns
+        : CLAUDE_DENY_PATTERNS
+    }
+    writeJson(metaPath, upgraded)
   }
 
   return { ok: true, botDir }
+}
+
+function removeDirIfEmpty(dirPath) {
+  try {
+    if (!fs.existsSync(dirPath)) return false
+    const entries = fs.readdirSync(dirPath)
+    if (entries.length === 0) {
+      fs.rmdirSync(dirPath)
+      return true
+    }
+  } catch {}
+  return false
+}
+
+export function cleanBotFolder(botDir) {
+  if (!botDir || !fs.existsSync(botDir)) return { cleaned: false, removed: [] }
+  const removed = []
+  const metaPath = path.join(botDir, '.orca-bot-guard.json')
+  const meta = readJsonSafe(metaPath)
+  const denyToRemove = Array.isArray(meta?.addedClaudeDenyPatterns)
+    ? new Set(meta.addedClaudeDenyPatterns)
+    : new Set(CLAUDE_DENY_PATTERNS)
+  const createdClaudeSettings = meta ? meta.createdClaudeSettings !== false : true
+
+  // 1. Remove GEMINI.md only if managed by orca-bot-guard
+  const geminiPath = path.join(botDir, 'GEMINI.md')
+  if (fs.existsSync(geminiPath)) {
+    try {
+      if (fs.readFileSync(geminiPath, 'utf8').includes('MANAGED BY orca-bot-guard')) {
+        fs.unlinkSync(geminiPath)
+        removed.push(geminiPath)
+      }
+    } catch {}
+  }
+
+  // 2. Remove .agents/rules/orca-bot-guard.md (+ empty parent dirs)
+  const agentsRulePath = path.join(botDir, '.agents', 'rules', 'orca-bot-guard.md')
+  if (fs.existsSync(agentsRulePath)) {
+    try {
+      fs.unlinkSync(agentsRulePath)
+      removed.push(agentsRulePath)
+      removeDirIfEmpty(path.join(botDir, '.agents', 'rules'))
+      removeDirIfEmpty(path.join(botDir, '.agents'))
+    } catch {}
+  }
+
+  // 3. Remove skills/orca-bot-guard/SKILL.md (+ empty parent dirs)
+  const skillDir = path.join(botDir, 'skills', 'orca-bot-guard')
+  if (fs.existsSync(skillDir)) {
+    try {
+      fs.rmSync(skillDir, { recursive: true, force: true })
+      removed.push(skillDir)
+      removeDirIfEmpty(path.join(botDir, 'skills'))
+    } catch {}
+  }
+
+  // 4. Revert only Bot Guard's added permissions.deny entries in .claude/settings.json
+  const claudeSettingsPath = path.join(botDir, '.claude', 'settings.json')
+  if (fs.existsSync(claudeSettingsPath)) {
+    const cfg = readJsonSafe(claudeSettingsPath)
+    if (cfg && typeof cfg === 'object') {
+      if (cfg.permissions && typeof cfg.permissions === 'object' && Array.isArray(cfg.permissions.deny)) {
+        const filtered = cfg.permissions.deny.filter((p) => !denyToRemove.has(p))
+        if (filtered.length !== cfg.permissions.deny.length) {
+          if (filtered.length > 0) {
+            cfg.permissions.deny = filtered
+          } else {
+            delete cfg.permissions.deny
+          }
+          if (Object.keys(cfg.permissions).length === 0) {
+            delete cfg.permissions
+          }
+          if (Object.keys(cfg).length === 0 && createdClaudeSettings) {
+            fs.unlinkSync(claudeSettingsPath)
+            removed.push(claudeSettingsPath)
+            removeDirIfEmpty(path.join(botDir, '.claude'))
+          } else {
+            writeJson(claudeSettingsPath, cfg)
+            removed.push(`${claudeSettingsPath}#permissions.deny`)
+          }
+        }
+      }
+    }
+  }
+
+  // 5. Remove .orca-bot-guard.json marker
+  if (fs.existsSync(metaPath)) {
+    try {
+      fs.unlinkSync(metaPath)
+      removed.push(metaPath)
+    } catch {}
+  }
+
+  return { cleaned: removed.length > 0, removed }
 }
 
 function buildAgHookCmd(nativeBinPath, runnerPath, event) {
@@ -612,26 +733,97 @@ export function uninstallGlobalHooks(homeDir) {
       removed.push(agHooksPath)
     }
   }
+  const agBak = `${agHooksPath}.bak-orca-bot-guard`
+  if (fs.existsSync(agBak)) {
+    try { fs.unlinkSync(agBak) } catch {}
+  }
 
   for (const p of [
     path.join(home, '.claude', 'settings.json'),
     path.join(home, '.codex', 'hooks.json'),
     path.join(home, 'Library', 'Application Support', 'Orca', 'codex-runtime-home', 'home', 'hooks.json')
   ]) {
-    if (!fs.existsSync(p)) continue
-    const cfg = readJsonSafe(p)
-    if (cfg?.hooks && typeof cfg.hooks === 'object') {
-      stripOurArrayHooks(cfg.hooks)
-      writeJson(p, cfg)
-      removed.push(p)
+    if (fs.existsSync(p)) {
+      const cfg = readJsonSafe(p)
+      if (cfg?.hooks && typeof cfg.hooks === 'object') {
+        const before = JSON.stringify(cfg.hooks)
+        stripOurArrayHooks(cfg.hooks)
+        if (JSON.stringify(cfg.hooks) !== before) {
+          if (Object.keys(cfg.hooks).length === 0) delete cfg.hooks
+          writeJson(p, cfg)
+          removed.push(p)
+        }
+      }
+    }
+    const bak = `${p}.bak-orca-bot-guard`
+    if (fs.existsSync(bak)) {
+      try { fs.unlinkSync(bak) } catch {}
     }
   }
   return { removed }
 }
 
+export function uninstallHostIntegration({ homeDir, preserveAudit = false } = {}) {
+  const home = getHomeDir(homeDir)
+  const { removed: removedHooks } = uninstallGlobalHooks(home)
+
+  // Clean managed files from every bot folder under ~/.orca/bots/*
+  const cleanedBots = []
+  const botsRoot = path.join(home, '.orca', 'bots')
+  if (fs.existsSync(botsRoot)) {
+    try {
+      for (const entry of fs.readdirSync(botsRoot, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue
+        const botDir = path.join(botsRoot, entry.name)
+        const res = cleanBotFolder(botDir)
+        if (res.cleaned) {
+          cleanedBots.push({ botName: entry.name, dir: botDir, removed: res.removed })
+        }
+      }
+    } catch {}
+  }
+
+  // Remove shims, runtime binaries, state, config (and audit log unless preserveAudit=true)
+  const guardDir = getGuardDir(home)
+  const shimsDir = path.join(guardDir, 'shims')
+  let removedShims = false
+  let removedRuntimeDir = false
+
+  if (fs.existsSync(shimsDir)) {
+    try {
+      fs.rmSync(shimsDir, { recursive: true, force: true })
+      removedShims = true
+    } catch {}
+  }
+
+  if (fs.existsSync(guardDir)) {
+    if (!preserveAudit) {
+      try {
+        fs.rmSync(guardDir, { recursive: true, force: true })
+        removedRuntimeDir = true
+      } catch {}
+    } else {
+      for (const sub of ['bin', 'src', 'state', 'config.json']) {
+        const target = path.join(guardDir, sub)
+        if (fs.existsSync(target)) {
+          try { fs.rmSync(target, { recursive: true, force: true }) } catch {}
+        }
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    removedHooks,
+    cleanedBots,
+    removedShims,
+    removedRuntimeDir
+  }
+}
+
 export function syncHostEnvironment({ pluginRoot, homeDir, settings } = {}) {
   const home = getHomeDir(homeDir)
-  const config = settings ? saveConfig(settings, home) : loadConfig(home)
+  const config = saveConfig({ ...(settings || {}), hostIntegrationEnabled: true }, home)
   const { guardDir, runnerPath, shimsDir, engine, nativeBinaryPath } = installRuntimeAndShims({ pluginRoot, homeDir: home })
   const hooksSynced = installGlobalHooks({ runnerPath, nativeBinaryPath: getNativeBinaryPath(home), homeDir: home })
 
@@ -654,6 +846,8 @@ export function syncHostEnvironment({ pluginRoot, homeDir, settings } = {}) {
     version: VERSION,
     engine,
     nativeBinaryPath,
+    hostIntegrationInstalled: true,
+    targetPathsDisclosure: HOST_TARGET_PATHS_DISCLOSURE,
     guardDir,
     runnerPath,
     shimsDir,
@@ -693,10 +887,18 @@ export function getHostSummary(homeDir) {
     return { agent: t.agent, path: t.path, installed }
   })
 
+  const shimsInstalled = fs.existsSync(path.join(getGuardDir(home), 'shims'))
+  const anyHookInstalled = hookChecks.some((h) => h.installed)
+  const anyBotProvisioned = bots.some((b) => b.provisioned)
+  const hostIntegrationInstalled =
+    Boolean(config.hostIntegrationEnabled) || anyHookInstalled || shimsInstalled || anyBotProvisioned
+
   return {
     version: VERSION,
     engine: nativeVer ? 'rust-native' : 'js-fallback',
     nativeBinaryPath: nativeVer ? nativePath : null,
+    hostIntegrationInstalled,
+    targetPathsDisclosure: HOST_TARGET_PATHS_DISCLOSURE,
     guardDir: getGuardDir(home),
     config,
     hooks: hookChecks,

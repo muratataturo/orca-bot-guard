@@ -5,6 +5,7 @@ import path from 'node:path'
 import { scanSecretsAndPII } from './detector.mjs'
 
 export const DEFAULT_CONFIG = {
+  hostIntegrationEnabled: false,
   mode: 'enforce',
   scope: 'bots-only',
   piiStrictness: 'strict',
@@ -46,6 +47,7 @@ export function loadConfig(homeDir) {
     return {
       ...DEFAULT_CONFIG,
       ...parsed,
+      hostIntegrationEnabled: Boolean(parsed.hostIntegrationEnabled),
       mode: parsed.mode === 'audit-only' ? 'audit-only' : 'enforce',
       scope: parsed.scope === 'all-workspaces' ? 'all-workspaces' : 'bots-only',
       piiStrictness: parsed.piiStrictness === 'standard' ? 'standard' : 'strict',

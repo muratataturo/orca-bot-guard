@@ -11,7 +11,9 @@ import {
   provisionBotFolder,
   resolveBotContext,
   syncHostEnvironment,
-  type HostSummary
+  uninstallHostIntegration,
+  type HostSummary,
+  type UninstallResult
 } from './core/provisioner.mjs'
 import {
   appendAudit,
@@ -20,11 +22,14 @@ import {
   getHomeDir,
   loadConfig,
   saveConfig,
+  type AuditRecord,
   type GuardConfig
 } from './core/state-audit.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const PLUGIN_ROOT = path.resolve(__dirname, '..')
+const STORAGE_AUDIT_KEY = 'worker-audit-events'
+const MAX_STORAGE_AUDIT = 40
 
 interface WorkspaceRow {
   id: string
@@ -36,7 +41,11 @@ let watcher: fs.FSWatcher | null = null
 let reconcileTimer: ReturnType<typeof setInterval> | null = null
 let knownBotDirs = new Set<string>()
 let cachedWorkspaces = new Map<string, WorkspaceRow>()
+let cachedBotTerminalIds = new Set<string>()
+let cachedTerminalPaths = new Map<string, string>()
 let cachedConfig: GuardConfig = loadConfig()
+let cachedDownloadOptIn = false
+let inMemoryAudit: AuditRecord[] = []
 let currentOrca: OrcaWorkerApi | null = null
 
 function isWslPath(p: string): boolean {
@@ -57,6 +66,14 @@ function isLocalWorkspace(workspaceId: string | null): boolean {
   return true
 }
 
+function isTerminalInBotScope(terminalId: string | undefined, homeDir: string): boolean {
+  if (!terminalId) return false
+  if (cachedBotTerminalIds.has(terminalId)) return true
+  const wsPath = cachedTerminalPaths.get(terminalId)
+  if (!wsPath) return false
+  return resolveBotContext({ cwd: wsPath, env: process.env, homeDir }).isBot
+}
+
 function collectStrings(value: unknown, depth = 0): string {
   if (depth > 4 || value == null) return ''
   if (typeof value === 'string') return value
@@ -69,50 +86,112 @@ function collectStrings(value: unknown, depth = 0): string {
   return ''
 }
 
-function readSettingsFromHost(orca: OrcaWorkerApi): Promise<Partial<GuardConfig>> {
+interface HostSettingsRead {
+  config: Partial<GuardConfig>
+  enableHostIntegration: boolean
+  enableNativeBinaryDownload: boolean
+}
+
+function readSettingsFromHost(orca: OrcaWorkerApi): Promise<HostSettingsRead> {
   return orca.settings
     .get()
     .then((all) => {
-      const next: Partial<GuardConfig> = {}
-      if (all.mode === 'enforce' || all.mode === 'audit-only') next.mode = all.mode
-      if (all.scope === 'bots-only' || all.scope === 'all-workspaces') next.scope = all.scope
+      const config: Partial<GuardConfig> = {}
+      const enableHostIntegration = all.enableHostIntegration === true
+      const enableNativeBinaryDownload = all.enableNativeBinaryDownload === true
+      config.hostIntegrationEnabled = enableHostIntegration
+      if (all.mode === 'enforce' || all.mode === 'audit-only') config.mode = all.mode
+      if (all.scope === 'bots-only' || all.scope === 'all-workspaces') config.scope = all.scope
       if (all.piiStrictness === 'strict' || all.piiStrictness === 'standard') {
-        next.piiStrictness = all.piiStrictness
+        config.piiStrictness = all.piiStrictness
       }
       if (typeof all.allowedEmailDomains === 'string') {
-        next.allowedEmailDomains = all.allowedEmailDomains
+        config.allowedEmailDomains = all.allowedEmailDomains
       }
       if (typeof all.autoLockdownThreshold === 'number' && Number.isFinite(all.autoLockdownThreshold)) {
-        next.autoLockdownThreshold = Math.max(1, Math.min(10, Math.round(all.autoLockdownThreshold)))
+        config.autoLockdownThreshold = Math.max(1, Math.min(10, Math.round(all.autoLockdownThreshold)))
       }
-      return next
+      return { config, enableHostIntegration, enableNativeBinaryDownload }
     })
-    .catch(() => ({}))
+    .catch(() => ({
+      config: { hostIntegrationEnabled: false },
+      enableHostIntegration: false,
+      enableNativeBinaryDownload: false
+    }))
 }
 
 async function refreshWorkspaceCache(orca: OrcaWorkerApi): Promise<void> {
   if (!orca.grantedCapabilities.includes('workspace:read')) return
+  const homeDir = getHomeDir()
   try {
     const res = await orca.host.call('workspace.list', {})
     const map = new Map<string, WorkspaceRow>()
+    const nextBotTerminals = new Set<string>()
+    const nextTerminalPaths = new Map<string, string>()
+
     for (const w of res.workspaces || []) {
-      map.set(w.id, { id: w.id, hostId: w.hostId ?? null, path: w.path || '' })
+      const row: WorkspaceRow = { id: w.id, hostId: w.hostId ?? null, path: w.path || '' }
+      map.set(w.id, row)
+      const isBotWs = row.path ? resolveBotContext({ cwd: row.path, env: process.env, homeDir }).isBot : false
+      if (orca.host.has('terminal.list')) {
+        try {
+          const tl = await orca.host.call('terminal.list', { workspaceId: w.id })
+          for (const t of tl.terminals || []) {
+            if (!t.id) continue
+            if (row.path) nextTerminalPaths.set(t.id, row.path)
+            if (isBotWs) nextBotTerminals.add(t.id)
+          }
+        } catch {
+          // Ignore per-workspace listing errors
+        }
+      }
     }
+
     cachedWorkspaces = map
+    cachedBotTerminalIds = nextBotTerminals
+    cachedTerminalPaths = nextTerminalPaths
   } catch {
     // Keep previous cache
   }
+}
+
+function buildEffectiveSummary(homeDir: string): HostSummary {
+  const base = getHostSummary(homeDir)
+  // Merge worker config when host integration is off so panel reflects Orca Settings accurately
+  const config: GuardConfig = base.hostIntegrationInstalled
+    ? base.config
+    : { ...base.config, ...cachedConfig }
+  const recentAudit =
+    base.recentAudit.length > 0 ? base.recentAudit : inMemoryAudit
+  const stats =
+    base.stats.total > 0
+      ? base.stats
+      : {
+          total: inMemoryAudit.length,
+          blocked: inMemoryAudit.filter((r) => r.decision === 'deny' || r.decision === 'block').length,
+          wouldBlock: inMemoryAudit.filter((r) => r.wouldDecision === 'deny' || r.wouldDecision === 'block').length,
+          allowed: inMemoryAudit.filter((r) => r.decision === 'allow' && !r.wouldDecision).length,
+          lockedSessions: 0
+        }
+  return { ...base, config, recentAudit, stats }
 }
 
 function updateStatusBar(orca: OrcaWorkerApi, summary: HostSummary): void {
   const botCount = summary.bots.length
   const blocked = summary.stats.blocked
   const memIssues = summary.memoryFindings.length
+  const hostOn = summary.config.hostIntegrationEnabled || summary.hostIntegrationInstalled
   const isAudit = summary.config.mode === 'audit-only'
-  const tone = memIssues > 0 ? 'warning' : isAudit ? 'accent' : 'success'
-  const icon = memIssues > 0 ? 'warning' : 'check'
-  const text = blocked > 0 ? `Bot Guard (${blocked})` : `Bot Guard · ${botCount}`
-  const tooltip = `Orca Bot Guard v${summary.version} (${summary.engine}, ${summary.config.mode}) — ${botCount} bot(s) protected, ${blocked} blocked, ${memIssues} memory alert(s)`
+  const tone = memIssues > 0 ? 'warning' : !hostOn ? 'neutral' : isAudit ? 'accent' : 'success'
+  const icon = memIssues > 0 ? 'warning' : hostOn ? 'check' : 'info'
+  const text = !hostOn
+    ? 'Bot Guard (In-App)'
+    : blocked > 0
+      ? `Bot Guard (${blocked})`
+      : `Bot Guard · ${botCount}`
+  const tooltip = hostOn
+    ? `Orca Bot Guard v${summary.version} (${summary.engine}, ${summary.config.mode}) — ${botCount} bot(s) protected, ${blocked} blocked, ${memIssues} memory alert(s)`
+    : `Orca Bot Guard v${summary.version} (in-app hooks only — open panel to opt into host integration)`
   void orca.host
     .call('statusBar.update', {
       id: 'bot-guard-status',
@@ -148,22 +227,68 @@ function recordWorkerDecision(
 ): void {
   const homeDir = getHomeDir()
   const isBlock = entry.decision === 'deny' || entry.decision === 'block'
-  const record = appendAudit(
-    {
-      botName: entry.botName,
-      agent: 'orca-worker',
-      layer: entry.layer,
-      surface: entry.surface,
-      event: entry.event,
-      decision: isBlock && cachedConfig.mode === 'audit-only' ? 'allow' : entry.decision,
-      wouldDecision: isBlock && cachedConfig.mode === 'audit-only' ? entry.decision : undefined,
-      ruleIds: entry.ruleIds,
-      summary: entry.summary,
-      sessionLockedDown: false
-    },
-    homeDir
-  )
+  const rawSummary = String(entry.summary || '').slice(0, 240)
+  const scrubbedSummary = scanSecretsAndPII(rawSummary, { checkInjection: false }).redactedText
+  const record: AuditRecord = {
+    timestamp: Date.now(),
+    botName: entry.botName,
+    agent: 'orca-worker',
+    layer: entry.layer,
+    surface: entry.surface,
+    event: entry.event,
+    decision: isBlock && cachedConfig.mode === 'audit-only' ? 'allow' : entry.decision,
+    ...(isBlock && cachedConfig.mode === 'audit-only' ? { wouldDecision: entry.decision } : {}),
+    ruleIds: [...new Set(entry.ruleIds.map(String))],
+    summary: scrubbedSummary,
+    sessionLockedDown: false
+  }
+
+  // Only write to ~/.orca/bot-guard/audit.jsonl when user opted into host integration
+  if (cachedConfig.hostIntegrationEnabled) {
+    appendAudit(record, homeDir)
+  } else {
+    inMemoryAudit = [record, ...inMemoryAudit].slice(0, MAX_STORAGE_AUDIT)
+    if (orca.grantedCapabilities.includes('storage:own')) {
+      void orca.storage.set(STORAGE_AUDIT_KEY, inMemoryAudit as unknown as never).catch(() => {})
+    }
+  }
   orca.log(`[${record.layer}] ${record.decision} ${record.surface} (${record.ruleIds.join(',') || 'ok'})`)
+}
+
+function stopBotWatcher(): void {
+  if (watcher) {
+    try { watcher.close() } catch {}
+    watcher = null
+  }
+  if (reconcileTimer) {
+    clearInterval(reconcileTimer)
+    reconcileTimer = null
+  }
+}
+
+function startBotWatcher(orca: OrcaWorkerApi): void {
+  if (watcher || reconcileTimer) return
+  const homeDir = getHomeDir()
+  const botsRoot = path.join(homeDir, '.orca', 'bots')
+  try {
+    fs.mkdirSync(botsRoot, { recursive: true })
+    watcher = fs.watch(botsRoot, { persistent: false }, () => {
+      if (currentOrca && cachedConfig.hostIntegrationEnabled) {
+        reconcileNewBots(currentOrca)
+      }
+    })
+  } catch {
+    watcher = null
+  }
+  reconcileTimer = setInterval(() => {
+    if (currentOrca) {
+      if (cachedConfig.hostIntegrationEnabled) {
+        reconcileNewBots(currentOrca)
+      }
+      void refreshWorkspaceCache(currentOrca)
+    }
+  }, 10_000)
+  reconcileTimer.unref?.()
 }
 
 function runSync(orca: OrcaWorkerApi, settingsOverride?: Partial<GuardConfig>): HostSummary {
@@ -171,7 +296,7 @@ function runSync(orca: OrcaWorkerApi, settingsOverride?: Partial<GuardConfig>): 
   const summary = syncHostEnvironment({
     pluginRoot: PLUGIN_ROOT,
     homeDir,
-    settings: settingsOverride
+    settings: { ...cachedConfig, ...(settingsOverride || {}), hostIntegrationEnabled: true }
   })
   cachedConfig = summary.config
   for (const bot of summary.bots) {
@@ -188,11 +313,36 @@ function runSync(orca: OrcaWorkerApi, settingsOverride?: Partial<GuardConfig>): 
     }
     knownBotDirs.add(bot.dir)
   }
+  startBotWatcher(orca)
   broadcastState(orca, summary)
   return summary
 }
 
+function runUninstall(
+  orca: OrcaWorkerApi,
+  options: { preserveAudit?: boolean } = {}
+): { uninstall: UninstallResult; state: HostSummary } {
+  const homeDir = getHomeDir()
+  stopBotWatcher()
+  knownBotDirs.clear()
+  const uninstall = uninstallHostIntegration({
+    homeDir,
+    preserveAudit: options.preserveAudit ?? false
+  })
+  cachedConfig = { ...cachedConfig, hostIntegrationEnabled: false }
+  if (!options.preserveAudit) {
+    inMemoryAudit = []
+  }
+  const state = buildEffectiveSummary(homeDir)
+  broadcastState(orca, state)
+  orca.log(
+    `Disabled host integration: removed ${uninstall.removedHooks.length} hook file(s), cleaned ${uninstall.cleanedBots.length} bot folder(s), removedShims=${uninstall.removedShims}`
+  )
+  return { uninstall, state }
+}
+
 function reconcileNewBots(orca: OrcaWorkerApi): void {
+  if (!cachedConfig.hostIntegrationEnabled) return
   const homeDir = getHomeDir()
   const botsRoot = path.join(homeDir, '.orca', 'bots')
   if (!fs.existsSync(botsRoot)) return
@@ -214,7 +364,7 @@ function reconcileNewBots(orca: OrcaWorkerApi): void {
     return
   }
   if (foundNew) {
-    const summary = getHostSummary(homeDir)
+    const summary = buildEffectiveSummary(homeDir)
     broadcastState(orca, summary)
     orca.log(`Reconciled bot folders; total protected=${summary.bots.length}`)
   }
@@ -224,25 +374,16 @@ export default function activate(orca: OrcaWorkerApi): void {
   currentOrca = orca
   const homeDir = getHomeDir()
 
-  // Initial synchronous config load so hooks are immediately ready
+  // Read-only config load on startup (ZERO filesystem writes when not opted in!)
   cachedConfig = loadConfig(homeDir)
 
   // Register fail-closed Orca lifecycle hooks (decide synchronously BEFORE any async host calls!)
   orca.hooks.on('terminal.send', (event, next) => {
+    if (cachedConfig.scope === 'bots-only' && !isTerminalInBotScope(event.terminalId, homeDir)) {
+      return next(event)
+    }
     const res = evaluateCommand(event.text, { homeDir, config: cachedConfig })
     if (res.action === 'deny') {
-      if (cachedConfig.mode === 'enforce') {
-        recordWorkerDecision(orca, {
-          botName: 'terminal',
-          layer: res.layer,
-          surface: res.surface,
-          event: 'terminal.send',
-          decision: 'deny',
-          ruleIds: res.ruleIds,
-          summary: res.reason
-        })
-        return { deny: `[Orca Bot Guard] ${res.reason}` }
-      }
       recordWorkerDecision(orca, {
         botName: 'terminal',
         layer: res.layer,
@@ -250,20 +391,32 @@ export default function activate(orca: OrcaWorkerApi): void {
         event: 'terminal.send',
         decision: 'deny',
         ruleIds: res.ruleIds,
-        summary: `[audit-only] ${res.reason}`
+        summary: cachedConfig.mode === 'audit-only' ? `[audit-only] ${res.reason}` : res.reason
       })
+      if (cachedConfig.mode === 'enforce') {
+        return { deny: `[Orca Bot Guard] ${res.reason}` }
+      }
     }
     return next(event)
   })
 
   orca.hooks.on('agent.prompt.before', (event, next) => {
+    if (cachedConfig.scope === 'bots-only' && !isTerminalInBotScope(event.terminalId, homeDir)) {
+      return next(event)
+    }
     const scan = scanSecretsAndPII(event.prompt, {
       piiStrictness: cachedConfig.piiStrictness,
       allowedEmailDomains: cachedConfig.allowedEmailDomains,
       checkInjection: true
     })
     if (scan.hasInjection || scan.hasSecret) {
-      const labels = [...new Set(scan.findings.filter((f) => f.category === 'injection' || f.category === 'secret').map((f) => f.label))].join(', ')
+      const labels = [
+        ...new Set(
+          scan.findings
+            .filter((f) => f.category === 'injection' || f.category === 'secret')
+            .map((f) => f.label)
+        )
+      ].join(', ')
       const reason = `Blocked prompt containing high-risk pattern (${labels}).`
       recordWorkerDecision(orca, {
         botName: event.agent || 'agent',
@@ -287,11 +440,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     const toolLow = String(event.tool || '').toLowerCase()
     const inputObj = event.input && typeof event.input === 'object' ? (event.input as Record<string, unknown>) : {}
 
-    // If scope is bots-only, check bot context using cached workspace path
     if (cachedConfig.scope === 'bots-only') {
       const ctx = resolveBotContext({ cwd, env: process.env, homeDir })
       if (!ctx.isBot) {
-        // Still always protect bot memory writes even from outside workspaces
         const maybePath = String(inputObj.path ?? inputObj.Path ?? inputObj.file_path ?? '')
         if (!(maybePath && isBotMemoryPath(maybePath, homeDir))) {
           return next(event)
@@ -346,7 +497,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         })
         if (scan.hasSecret || scan.hasPII || scan.hasExfil) {
           const labels = [...new Set(scan.findings.map((f) => f.label))].join(', ')
-          const reason = `Blocked writing secrets/PII (${labels}) to bot memory (${path.basename(filePath)}).`
+          const reason = `Blocked saving secrets/PII (${labels}) to bot memory (${path.basename(filePath)}).`
           recordWorkerDecision(orca, {
             botName: event.agent || 'agent',
             layer: 'L5-memory',
@@ -367,8 +518,17 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.hooks.on('agent.launch.before', (event, next) => {
+    // Only inject desktop shim PATH when user explicitly opted into host integration
+    if (!cachedConfig.hostIntegrationEnabled) {
+      return next(event)
+    }
     // Only inject desktop shim PATH for verified local (non-SSH, non-WSL, non-runtime) workspaces
     if (!isLocalWorkspace(event.workspaceId)) {
+      return next(event)
+    }
+    const ws = event.workspaceId ? cachedWorkspaces.get(event.workspaceId) : undefined
+    const ctx = resolveBotContext({ cwd: ws?.path || '', env: event.env, homeDir })
+    if (cachedConfig.scope === 'bots-only' && !ctx.isBot) {
       return next(event)
     }
     const shimsDir = path.join(getGuardDir(homeDir), 'shims')
@@ -383,7 +543,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       ...event,
       env: {
         ...event.env,
-        ORCA_BOT_GUARD: '1',
+        BOT_GUARD_ACTIVE: '1',
         PATH: nextPath
       }
     })
@@ -418,12 +578,29 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   // Register palette commands
-  orca.commands.register('botGuard.syncNow', () => {
-    const summary = runSync(orca)
-    return `Bot Guard synced: ${summary.bots.length} bot(s) protected, ${summary.stats.blocked} blocked.`
+  orca.commands.register('botGuard.syncNow', async () => {
+    if (orca.grantedCapabilities.includes('settings:own')) {
+      try { await orca.settings.set('enableHostIntegration', true) } catch {}
+    }
+    const summary = runSync(orca, { hostIntegrationEnabled: true })
+    if (cachedDownloadOptIn && summary.engine !== 'rust-native') {
+      const dl = await downloadReleaseBinaryIfMissing({ homeDir })
+      if (dl.ok && dl.downloaded) {
+        orca.log(`Downloaded verified native Rust engine: ${dl.nativeBinaryPath}`)
+        runSync(orca)
+      }
+    }
+    return `Bot Guard host integration enabled: ${summary.bots.length} bot(s) protected, ${summary.stats.blocked} blocked.`
+  })
+  orca.commands.register('botGuard.uninstallHostIntegration', async () => {
+    if (orca.grantedCapabilities.includes('settings:own')) {
+      try { await orca.settings.set('enableHostIntegration', false) } catch {}
+    }
+    const { uninstall } = runUninstall(orca)
+    return `Bot Guard host integration removed: ${uninstall.removedHooks.length} hook file(s), ${uninstall.cleanedBots.length} bot folder(s), shims=${uninstall.removedShims}.`
   })
   orca.commands.register('botGuard.scanMemory', () => {
-    const summary = getHostSummary(homeDir)
+    const summary = buildEffectiveSummary(homeDir)
     broadcastState(orca, summary)
     return summary.memoryFindings.length === 0
       ? `Memory audit clean across ${summary.bots.length} bot(s).`
@@ -431,26 +608,51 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
   orca.commands.register('botGuard.clearLockdowns', () => {
     const { cleared } = clearAllLockdowns(homeDir)
-    const summary = getHostSummary(homeDir)
+    const summary = buildEffectiveSummary(homeDir)
     broadcastState(orca, summary)
     return `Cleared ${cleared} session state file(s).`
   })
 
   // Register typed panel handlers
   orca.panels.handle('guard.getState', () => {
-    const summary = getHostSummary(homeDir)
+    const summary = buildEffectiveSummary(homeDir)
     updateStatusBar(orca, summary)
     return summary
   })
-  orca.panels.handle('guard.syncNow', () => runSync(orca))
+  orca.panels.handle('guard.syncNow', () => {
+    if (!cachedConfig.hostIntegrationEnabled) {
+      return buildEffectiveSummary(homeDir)
+    }
+    return runSync(orca)
+  })
+  orca.panels.handle('guard.enableHostIntegration', async () => {
+    if (orca.grantedCapabilities.includes('settings:own')) {
+      try { await orca.settings.set('enableHostIntegration', true) } catch {}
+    }
+    const summary = runSync(orca, { hostIntegrationEnabled: true })
+    if (cachedDownloadOptIn && summary.engine !== 'rust-native') {
+      const dl = await downloadReleaseBinaryIfMissing({ homeDir })
+      if (dl.ok && dl.downloaded) {
+        orca.log(`Downloaded verified native Rust engine: ${dl.nativeBinaryPath}`)
+        return runSync(orca)
+      }
+    }
+    return summary
+  })
+  orca.panels.handle('guard.uninstallHostIntegration', async (input) => {
+    if (orca.grantedCapabilities.includes('settings:own')) {
+      try { await orca.settings.set('enableHostIntegration', false) } catch {}
+    }
+    return runUninstall(orca, { preserveAudit: Boolean(input?.preserveAudit) })
+  })
   orca.panels.handle('guard.scanMemory', () => {
-    const summary = getHostSummary(homeDir)
+    const summary = buildEffectiveSummary(homeDir)
     broadcastState(orca, summary)
     return summary
   })
   orca.panels.handle('guard.clearLockdowns', () => {
     const { cleared } = clearAllLockdowns(homeDir)
-    const state = getHostSummary(homeDir)
+    const state = buildEffectiveSummary(homeDir)
     broadcastState(orca, state)
     return { cleared, state }
   })
@@ -464,54 +666,64 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   // React to Orca Settings changes immediately
   orca.settings.onDidChange(() => {
-    void readSettingsFromHost(orca).then((s) => {
-      cachedConfig = saveConfig(s, homeDir)
-      const summary = getHostSummary(homeDir)
-      broadcastState(orca, summary)
+    void readSettingsFromHost(orca).then(({ config, enableHostIntegration, enableNativeBinaryDownload }) => {
+      const wasEnabled = cachedConfig.hostIntegrationEnabled
+      cachedConfig = { ...cachedConfig, ...config, hostIntegrationEnabled: enableHostIntegration }
+      cachedDownloadOptIn = enableNativeBinaryDownload
+
+      if (enableHostIntegration) {
+        saveConfig(cachedConfig, homeDir)
+        const summary = runSync(orca, cachedConfig)
+        if (enableNativeBinaryDownload && summary.engine !== 'rust-native') {
+          void downloadReleaseBinaryIfMissing({ homeDir }).then((dl) => {
+            if (dl.ok && dl.downloaded && currentOrca && cachedConfig.hostIntegrationEnabled) {
+              currentOrca.log(`Downloaded verified native Rust engine: ${dl.nativeBinaryPath}`)
+              runSync(currentOrca)
+            }
+          })
+        }
+      } else if (wasEnabled) {
+        runUninstall(orca)
+      } else {
+        const summary = buildEffectiveSummary(homeDir)
+        broadcastState(orca, summary)
+      }
     })
   })
 
-  // Initial sync & workspace cache warmup (+ async SHA-256 verified native binary fetch when absent)
+  // Initial read-only warmup: ONLY touch external host files if user explicitly opted in!
   void (async () => {
-    const settings = await readSettingsFromHost(orca)
+    const { config, enableHostIntegration, enableNativeBinaryDownload } = await readSettingsFromHost(orca)
+    cachedConfig = { ...cachedConfig, ...config, hostIntegrationEnabled: enableHostIntegration }
+    cachedDownloadOptIn = enableNativeBinaryDownload
+
+    if (orca.grantedCapabilities.includes('storage:own')) {
+      try {
+        const saved = await orca.storage.get(STORAGE_AUDIT_KEY)
+        if (Array.isArray(saved)) inMemoryAudit = saved as unknown as AuditRecord[]
+      } catch {}
+    }
+
     await refreshWorkspaceCache(orca)
-    const initial = Object.keys(settings).length > 0 ? runSync(orca, settings) : runSync(orca)
-    if (initial.engine !== 'rust-native') {
-      const dl = await downloadReleaseBinaryIfMissing({ homeDir })
-      if (dl.ok && dl.downloaded) {
-        orca.log(`Downloaded verified native Rust engine: ${dl.nativeBinaryPath}`)
-        runSync(orca)
+
+    if (enableHostIntegration) {
+      const initial = runSync(orca, cachedConfig)
+      if (enableNativeBinaryDownload && initial.engine !== 'rust-native') {
+        const dl = await downloadReleaseBinaryIfMissing({ homeDir })
+        if (dl.ok && dl.downloaded && currentOrca && cachedConfig.hostIntegrationEnabled) {
+          orca.log(`Downloaded verified native Rust engine: ${dl.nativeBinaryPath}`)
+          runSync(currentOrca)
+        }
       }
+    } else {
+      // Zero external writes on default activation; only update in-Orca status bar & panel
+      const summary = buildEffectiveSummary(homeDir)
+      broadcastState(orca, summary)
     }
   })()
-
-  // Watch ~/.orca/bots for newly created bots + 10s reconciliation
-  const botsRoot = path.join(homeDir, '.orca', 'bots')
-  try {
-    fs.mkdirSync(botsRoot, { recursive: true })
-    watcher = fs.watch(botsRoot, { persistent: false }, () => {
-      if (currentOrca) reconcileNewBots(currentOrca)
-    })
-  } catch {
-    watcher = null
-  }
-  reconcileTimer = setInterval(() => {
-    if (currentOrca) {
-      reconcileNewBots(currentOrca)
-      void refreshWorkspaceCache(currentOrca)
-    }
-  }, 10_000)
-  reconcileTimer.unref?.()
 }
 
 export function deactivate(): void {
-  if (watcher) {
-    try { watcher.close() } catch {}
-    watcher = null
-  }
-  if (reconcileTimer) {
-    clearInterval(reconcileTimer)
-    reconcileTimer = null
-  }
+  stopBotWatcher()
   currentOrca = null
 }

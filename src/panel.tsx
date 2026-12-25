@@ -45,12 +45,41 @@ async function loadState() {
   }
 }
 
+async function handleEnableHostIntegration() {
+  set(loadingAtom, true)
+  try {
+    const next = await plugin.request('guard.enableHostIntegration')
+    set(summaryAtom, next)
+    set(statusMsgAtom, `Host integration enabled: ${next.bots.length} bot(s) protected.`)
+  } catch (err) {
+    set(statusMsgAtom, err instanceof Error ? err.message : String(err))
+  } finally {
+    set(loadingAtom, false)
+  }
+}
+
 async function handleSync() {
   set(loadingAtom, true)
   try {
     const next = await plugin.request('guard.syncNow')
     set(summaryAtom, next)
     set(statusMsgAtom, `Synced ${next.bots.length} bot(s) and global hooks.`)
+  } catch (err) {
+    set(statusMsgAtom, err instanceof Error ? err.message : String(err))
+  } finally {
+    set(loadingAtom, false)
+  }
+}
+
+async function handleUninstallHostIntegration() {
+  set(loadingAtom, true)
+  try {
+    const res = await plugin.request('guard.uninstallHostIntegration', { preserveAudit: false })
+    set(summaryAtom, res.state)
+    set(
+      statusMsgAtom,
+      `Removed ${res.uninstall.removedHooks.length} hook file(s), cleaned ${res.uninstall.cleanedBots.length} bot folder(s), removed shims.`
+    )
   } catch (err) {
     set(statusMsgAtom, err instanceof Error ? err.message : String(err))
   } finally {
@@ -131,11 +160,14 @@ export default function BotGuardPanel() {
   }
 
   const mode = summary?.config.mode ?? 'enforce'
+  const hostEnabled = Boolean(summary?.config.hostIntegrationEnabled)
+  const hostInstalled = Boolean(summary?.hostIntegrationInstalled)
   const bots = summary?.bots ?? []
   const hooks = summary?.hooks ?? summary?.hooksSynced ?? []
   const recentAudit = summary?.recentAudit ?? []
   const stats = summary?.stats ?? { total: 0, blocked: 0, wouldBlock: 0, allowed: 0, lockedSessions: 0 }
   const memAlerts = summary?.memoryFindings ?? []
+  const disclosure = summary?.targetPathsDisclosure ?? []
 
   return (
     <Stack gap="md">
@@ -145,9 +177,11 @@ export default function BotGuardPanel() {
           <Badge tone={mode === 'enforce' ? 'success' : 'warning'}>{mode}</Badge>
         </Row>
         <Row gap="xs">
-          <Button size="xs" icon="refresh" disabled={loading} onPress={() => void handleSync()}>
-            Sync
-          </Button>
+          {hostEnabled ? (
+            <Button size="xs" icon="refresh" disabled={loading} onPress={() => void handleSync()}>
+              Sync
+            </Button>
+          ) : null}
           <Button size="xs" variant="outline" disabled={loading} onPress={() => void handleResetLockdowns()}>
             Reset Locks
           </Button>
@@ -168,11 +202,13 @@ export default function BotGuardPanel() {
         <Tab value="overview" label="Overview" icon="bot">
           <Stack gap="sm">
             <Callout
-              tone={memAlerts.length > 0 ? 'warning' : mode === 'enforce' ? 'success' : 'accent'}
+              tone={memAlerts.length > 0 ? 'warning' : !hostEnabled ? 'neutral' : mode === 'enforce' ? 'success' : 'accent'}
               title={
                 memAlerts.length > 0
                   ? `${memAlerts.length} memory alert(s) found`
-                  : `7-Layer DLP & PII Defense Active (v${summary?.version ?? '0.2.0'})`
+                  : hostEnabled
+                    ? `7-Layer DLP & PII Defense Active (v${summary?.version ?? '0.3.0'})`
+                    : `In-App Hooks Active (v${summary?.version ?? '0.3.0'}) — Host Integration Off`
               }
             >
               <Text size="xs">
@@ -180,11 +216,51 @@ export default function BotGuardPanel() {
               </Text>
             </Callout>
 
-            <Card title="Protected Orca Bots" description="Automatically provisioned on creation and every sync">
+            <Card
+              title="Host Integration (Opt-In)"
+              description={
+                hostEnabled || hostInstalled
+                  ? 'Multi-agent global hooks, CLI shims, and ~/.orca/bots/* rules are installed.'
+                  : 'Off by default: zero files are written outside Orca unless you opt in below.'
+              }
+            >
+              <Stack gap="xs">
+                {disclosure.length > 0 ? (
+                  <Code block>{disclosure.join('\n')}</Code>
+                ) : null}
+                <Row gap="xs" wrap>
+                  {!hostEnabled ? (
+                    <Button
+                      size="xs"
+                      tone="accent"
+                      icon="check"
+                      disabled={loading}
+                      onPress={() => void handleEnableHostIntegration()}
+                    >
+                      Enable Host Integration
+                    </Button>
+                  ) : null}
+                  {hostEnabled || hostInstalled ? (
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      tone="danger"
+                      icon="delete"
+                      disabled={loading}
+                      onPress={() => void handleUninstallHostIntegration()}
+                    >
+                      Disable & Remove Host Files
+                    </Button>
+                  ) : null}
+                </Row>
+              </Stack>
+            </Card>
+
+            <Card title="Protected Orca Bots" description="Automatically provisioned when Host Integration is enabled">
               {bots.length === 0 ? (
                 <EmptyState
                   title="No Orca bots found yet"
-                  description="Future bots created under ~/.orca/bots/ are protected automatically."
+                  description="When Host Integration is enabled, future bots under ~/.orca/bots/ are protected automatically."
                   icon="bot"
                 />
               ) : (
@@ -201,7 +277,7 @@ export default function BotGuardPanel() {
                     cells: {
                       name: b.name,
                       agent: b.agent,
-                      guard: b.provisioned ? 'Active' : 'Pending',
+                      guard: b.provisioned ? 'Active' : 'Not Provisioned',
                       memory: b.memoryIssues === 0 ? 'Clean' : `${b.memoryIssues} Alert`
                     }
                   }))}
@@ -214,7 +290,7 @@ export default function BotGuardPanel() {
               </Row>
             </Card>
 
-            <Card title="Global Hook Layers" description="Multi-agent enforcement on Turn 1">
+            <Card title="Global Hook Layers" description="Multi-agent enforcement on Turn 1 (opt-in)">
               <KeyValue
                 items={[
                   {
@@ -224,8 +300,8 @@ export default function BotGuardPanel() {
                   },
                   ...hooks.map((h) => ({
                     label: h.agent,
-                    value: h.installed || h.ok ? 'Installed' : 'Not detected',
-                    tone: h.installed || h.ok ? ('success' as const) : ('warning' as const)
+                    value: h.installed || h.ok ? 'Installed' : 'Not installed',
+                    tone: h.installed || h.ok ? ('success' as const) : ('neutral' as const)
                   }))
                 ]}
               />

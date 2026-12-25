@@ -39,14 +39,16 @@ Multi-layer DLP & PII defense-in-depth extension for **all current and future Or
 
 ```bash
 # 最新リリースタグからインストール（初回は承認フィンガープリントが返ります）
-orca plugin install muratataturo/orca-bot-guard@v0.2.0 --json
+orca plugin install muratataturo/orca-bot-guard@v0.3.0 --json
 
 # 表示された権限・公開元を確認した上で、返されたフィンガープリントで承認
-orca plugin install muratataturo/orca-bot-guard@v0.2.0 --approve <fingerprint> --json
+orca plugin install muratataturo/orca-bot-guard@v0.3.0 --approve <fingerprint> --json
 
-# アップデート（バージョン管理：v0.1.0 → v0.2.0 もそのまま更新可能）
+# アップデート（バージョン管理）
 orca plugin update muratataturo.bot-guard --json
 ```
+
+> **オプトイン設計（v0.3.0+）**: インストール直後は **外部エージェント設定・`~/.orca/bots/*`・CLI shim へ一切書き込みません**。Bot Guard パネルの **「Enable Host Integration」** ボタン（またはコマンドパレット / Settings `enableHostIntegration` / `orca-bot-guard sync`）で明示的に有効化したときのみ、以下のパスへプロビジョニングします。いつでも **「Disable & Remove Host Files」** または `orca-bot-guard uninstall` でユーザー設定を残したまま完全撤去できます。
 
 > **Plugin ID について**: Orca の予約ルール（`orca-*` は公式カタログ専用）に従い、マニフェスト上の `id` は `bot-guard`、インストール ID は `muratataturo.bot-guard` になります。
 
@@ -56,6 +58,8 @@ orca plugin update muratataturo.bot-guard --json
 
 | Setting | Default | 説明 |
 | :--- | :--- | :--- |
+| `enableHostIntegration` | `false` | グローバルフック・CLI shim・`~/.orca/bots/*` への書込みを明示的に許可（OFF に戻すと自動撤去） |
+| `enableNativeBinaryDownload` | `false` | Host Integration 有効時、未導入なら GitHub Releases から SHA-256 検証付きで Rust バイナリを取得 |
 | `mode` | `enforce` | `enforce`（遮断）/ `audit-only`（ログ記録のみ） |
 | `scope` | `bots-only` | `bots-only`（既存・新規のすべての Orca Bot）/ `all-workspaces`（通常ワークスペースにも適用） |
 | `piiStrictness` | `strict` | `strict`（文脈なしの 12 桁マイナンバー候補も検査）/ `standard`（ハイフンまたは近傍語必須） |
@@ -71,7 +75,8 @@ node ~/.orca/bot-guard/bin/orca-bot-guard.mjs status          # 保護中 Bot・
 node ~/.orca/bot-guard/bin/orca-bot-guard.mjs sync            # グローバルフック・shim・全 Bot を再同期
 node ~/.orca/bot-guard/bin/orca-bot-guard.mjs audit-verify    # 監査ログに生機密/PII が 0 件か検証
 node ~/.orca/bot-guard/bin/orca-bot-guard.mjs reset-lockdowns # セッションロックダウンを解除
-node ~/.orca/bot-guard/bin/orca-bot-guard.mjs uninstall-hooks # グローバルフックから安全に削除
+node ~/.orca/bot-guard/bin/orca-bot-guard.mjs uninstall       # グローバルフック・shim・Bot内管理ファイル・runtime を完全撤去（ユーザー設定は保持）
+node ~/.orca/bot-guard/bin/orca-bot-guard.mjs uninstall-hooks # 完全撤去（--hooks-only でグローバルフックのみ削除）
 ```
 
 ---

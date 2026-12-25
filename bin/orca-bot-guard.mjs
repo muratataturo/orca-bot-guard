@@ -9,7 +9,8 @@ import {
   provisionBotFolder,
   resolveBotContext,
   syncHostEnvironment,
-  uninstallGlobalHooks
+  uninstallGlobalHooks,
+  uninstallHostIntegration
 } from '../src/core/provisioner.mjs'
 import {
   appendAudit,
@@ -191,8 +192,8 @@ async function handleHook(args) {
     return writeAllow(agent, event)
   }
 
-  // Lazy-provision any newly created bot folder on Turn 1, Millisecond 0
-  if (botCtx.isBot && botCtx.botDir && fs.existsSync(botCtx.botDir)) {
+  // Lazy-provision any newly created bot folder on Turn 1 ONLY when user opted into host integration
+  if (config.hostIntegrationEnabled && botCtx.isBot && botCtx.botDir && fs.existsSync(botCtx.botDir)) {
     const marker = path.join(botCtx.botDir, '.orca-bot-guard.json')
     if (!fs.existsSync(marker)) {
       try {
@@ -494,7 +495,12 @@ async function handleCheckArgv(args) {
   const cwd = process.cwd()
   const botCtx = resolveBotContext({ cwd, env: process.env, homeDir })
 
-  if (config.scope === 'bots-only' && !botCtx.isBot && process.env.ORCA_BOT_GUARD !== '1') {
+  if (
+    config.scope === 'bots-only' &&
+    !botCtx.isBot &&
+    process.env.BOT_GUARD_ACTIVE !== '1' &&
+    process.env.ORCA_BOT_GUARD !== '1'
+  ) {
     return
   }
 
@@ -577,8 +583,17 @@ async function main() {
     emitJson(clearAllLockdowns(homeDir))
     return
   }
+  if (cmd === 'uninstall') {
+    const preserveAudit = args.includes('--preserve-audit')
+    emitJson(uninstallHostIntegration({ homeDir, preserveAudit }))
+    return
+  }
   if (cmd === 'uninstall-hooks') {
-    emitJson(uninstallGlobalHooks(homeDir))
+    if (args.includes('--hooks-only')) {
+      emitJson(uninstallGlobalHooks(homeDir))
+    } else {
+      emitJson(uninstallHostIntegration({ homeDir, preserveAudit: args.includes('--preserve-audit') }))
+    }
     return
   }
   process.stderr.write(`Unknown command: ${cmd}\n`)
