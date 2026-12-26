@@ -2,6 +2,28 @@
 
 All notable changes to `orca-bot-guard` will be documented in this file.
 
+## [0.5.0] - 2026-12-26
+
+### Added
+- **Obfuscation-resistant DLP & PII decoding (JS & Rust exact parity)**:
+  - Full-width ASCII, full-width space, zero-width formatting (`U+200B/200C/200D/2060/FEFF/00AD`), and digit-adjacent dash normalization (`ー`, `−`, `–`, `—` → `-` while preserving katakana words such as `マイナンバー`).
+  - Single-step lossy UTF-8 URL percent-encoding (`%XX`) scan (`OBF-URL-ENCODED`) including multi-token `%20` prompt injection detection.
+  - Single-step strict Base64 / Base64URL decode scan (`OBF-BASE64`, excluding pure hex / non-printable payloads).
+- **In-App MCP & WebFetch egress parity**:
+  - `agent.tool.before` in `src/worker.ts` now scans `WebFetch` / `WebSearch` URLs/queries and `mcp__*` / `mcp:` / `mcp.` tool arguments even when Host Integration is off (`scope: "bots-only"` still leaves regular workspaces untouched).
+- **Per-bot policies & ReDoS-safe custom NG rules (All-A design)**:
+  - Stored outside bot folders in `~/.orca/bot-guard/policies/` (`_global.json` + `<bot>.json`, `0700`/`0600`) when Host Integration is on, and strictly inside `orca.storage` (`storage:own`) when off.
+  - Layer-2 self-tampering guard (`PATH-GUARD-CONFIG`) blocks agents from reading/editing `~/.orca/bot-guard/` via file tools, symlinks, shell commands, inline scripts, or Claude `permissions.deny`.
+  - Additive Global + per-bot custom NG rules (`keyword` and linear-time ReDoS-validated `regex` with custom `[REDACTED:LABEL:HASH]` tags) applied identically across plain, obfuscated, CLI shim, Stop gate, and memory audits.
+  - Per-bot overrides for `mode`, `piiStrictness`, and email domain allowlist merge mode (`extend` vs `replace`, where blank `replace` blocks all email domains including `example.com`).
+  - New **`Policies` tab** inside the **Bot Guard** sidebar panel + **Simulate as Bot** selector in **Live Scanner**.
+- **Desktop block notifications**:
+  - New `desktopNotifications` setting (`important-only` default, `all-blocks`, `off`) using existing `notifications:show` capability with a 30s per-session/bot cooldown and zero raw secret/PII content.
+  - Tails newly appended external CLI/Rust hook entries in `audit.jsonl` when Host Integration is active so external blocks also trigger notifications and live UI refreshes.
+
+### Notes
+- Adds no new capabilities, hooks, commands, or panels in `orca-plugin.json`, enabling seamless updates from `v0.4.0` without re-approval.
+
 ## [0.4.0] - 2026-12-25
 
 ### Security (Addresses Orca Community Plugin Directory Review #1 Follow-up)

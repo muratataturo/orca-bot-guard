@@ -1,5 +1,6 @@
 import type { HostSummary, UninstallResult } from './core/provisioner.mjs'
 import type { GuardFinding } from './core/detector.mjs'
+import type { BotPolicy, CustomRule } from './core/policy.mjs'
 
 export interface TestScanResult {
   findings: GuardFinding[]
@@ -18,6 +19,13 @@ export interface ClearLockdownsResult {
 
 export interface DisableHostResult {
   uninstall: UninstallResult
+  state: HostSummary
+}
+
+export interface PolicyMutationResult {
+  ok: boolean
+  error?: string
+  rule?: CustomRule
   state: HostSummary
 }
 
@@ -47,8 +55,34 @@ declare module 'orca' {
       input?: Record<string, never>
       output: ClearLockdownsResult
     }
+    'guard.saveBotPolicy': {
+      input: Partial<BotPolicy> & { botName: string }
+      output: PolicyMutationResult
+    }
+    'guard.resetBotPolicy': {
+      input: { botName: string }
+      output: PolicyMutationResult
+    }
+    'guard.addCustomRule': {
+      input: {
+        botName?: string
+        kind: 'keyword' | 'regex'
+        category: 'secret' | 'pii'
+        pattern: string
+        label?: string
+        caseInsensitive?: boolean
+      }
+      output: PolicyMutationResult
+    }
+    'guard.removeCustomRule': {
+      input: {
+        botName?: string
+        ruleId: string
+      }
+      output: PolicyMutationResult
+    }
     'guard.testScan': {
-      input: { text: string }
+      input: { text: string; botName?: string }
       output: TestScanResult
     }
   }

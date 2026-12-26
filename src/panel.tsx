@@ -4,13 +4,16 @@ import {
   Button,
   Callout,
   Card,
+  Checkbox,
   Code,
   EmptyState,
   Heading,
+  Input,
   KeyValue,
   plugin,
   read,
   Row,
+  Select,
   set,
   Spinner,
   Stack,
@@ -22,21 +25,57 @@ import {
   type PanelContext
 } from 'orca'
 import './protocol.ts'
+import type { BotPolicy, CustomRule } from './core/policy.mjs'
 import type { HostSummary } from './core/provisioner.mjs'
 import type { TestScanResult } from './protocol.ts'
+
+const GLOBAL_SCOPE = '__global__'
 
 const activeTabAtom = atom('bot-guard-tab', 'overview')
 const summaryAtom = atom<HostSummary | null>('bot-guard-summary', null)
 const loadingAtom = atom('bot-guard-loading', true)
 const statusMsgAtom = atom('bot-guard-status-msg', '')
 const scanInputAtom = atom('bot-guard-scan-input', '')
+const scanBotAtom = atom('bot-guard-scan-bot', GLOBAL_SCOPE)
 const scanResultAtom = atom<TestScanResult | null>('bot-guard-scan-result', null)
+
+// Policies tab state
+const policyScopeAtom = atom('bot-guard-policy-scope', GLOBAL_SCOPE)
+const customBotInputAtom = atom('bot-guard-custom-bot-input', '')
+const polModeAtom = atom<'inherit' | 'enforce' | 'audit-only'>('bot-guard-pol-mode', 'inherit')
+const polStrictAtom = atom<'inherit' | 'strict' | 'standard'>('bot-guard-pol-strict', 'inherit')
+const polEmailModeAtom = atom<'extend' | 'replace'>('bot-guard-pol-email-mode', 'extend')
+const polDomainsAtom = atom('bot-guard-pol-domains', '')
+
+// New custom rule draft
+const ruleKindAtom = atom<'keyword' | 'regex'>('bot-guard-rule-kind', 'keyword')
+const ruleCategoryAtom = atom<'secret' | 'pii'>('bot-guard-rule-cat', 'secret')
+const rulePatternAtom = atom('bot-guard-rule-pattern', '')
+const ruleLabelAtom = atom('bot-guard-rule-label', '')
+const ruleCaseInsensitiveAtom = atom('bot-guard-rule-ci', false)
+const ruleErrorAtom = atom('bot-guard-rule-error', '')
+
+function syncPolicyDraftFromSummary(summary: HostSummary | null, scope: string) {
+  if (!summary || scope === GLOBAL_SCOPE) {
+    set(polModeAtom, 'inherit')
+    set(polStrictAtom, 'inherit')
+    set(polEmailModeAtom, 'extend')
+    set(polDomainsAtom, '')
+    return
+  }
+  const existing: BotPolicy | undefined = summary.policies?.botPolicies?.[scope]
+  set(polModeAtom, existing?.mode ?? 'inherit')
+  set(polStrictAtom, existing?.piiStrictness ?? 'inherit')
+  set(polEmailModeAtom, existing?.emailDomainPolicy ?? 'extend')
+  set(polDomainsAtom, existing?.allowedEmailDomains ?? '')
+}
 
 async function loadState() {
   set(loadingAtom, true)
   try {
     const next = await plugin.request('guard.getState')
     set(summaryAtom, next)
+    syncPolicyDraftFromSummary(next, read(policyScopeAtom))
     set(statusMsgAtom, '')
   } catch (err) {
     set(statusMsgAtom, err instanceof Error ? err.message : String(err))
@@ -118,14 +157,120 @@ async function handleScanMemory() {
   }
 }
 
+async function handleSaveBotPolicy() {
+  const scope = read(policyScopeAtom)
+  if (scope === GLOBAL_SCOPE) return
+  set(loadingAtom, true)
+  set(ruleErrorAtom, '')
+  try {
+    const res = await plugin.request('guard.saveBotPolicy', {
+      botName: scope,
+      mode: read(polModeAtom),
+      piiStrictness: read(polStrictAtom),
+      emailDomainPolicy: read(polEmailModeAtom),
+      allowedEmailDomains: read(polDomainsAtom)
+    })
+    set(summaryAtom, res.state)
+    if (!res.ok) {
+      set(ruleErrorAtom, res.error || 'Failed to save bot policy.')
+    } else {
+      syncPolicyDraftFromSummary(res.state, scope)
+      set(statusMsgAtom, `Saved policy override for "${scope}".`)
+    }
+  } catch (err) {
+    set(ruleErrorAtom, err instanceof Error ? err.message : String(err))
+  } finally {
+    set(loadingAtom, false)
+  }
+}
+
+async function handleResetBotPolicy() {
+  const scope = read(policyScopeAtom)
+  if (scope === GLOBAL_SCOPE) return
+  set(loadingAtom, true)
+  set(ruleErrorAtom, '')
+  try {
+    const res = await plugin.request('guard.resetBotPolicy', { botName: scope })
+    set(summaryAtom, res.state)
+    syncPolicyDraftFromSummary(res.state, scope)
+    set(statusMsgAtom, `Reset policy overrides for "${scope}" to global defaults.`)
+  } catch (err) {
+    set(ruleErrorAtom, err instanceof Error ? err.message : String(err))
+  } finally {
+    set(loadingAtom, false)
+  }
+}
+
+async function handleAddRule() {
+  const pattern = read(rulePatternAtom).trim()
+  if (!pattern) {
+    set(ruleErrorAtom, 'Enter a keyword or regex pattern.')
+    return
+  }
+  const scope = read(policyScopeAtom)
+  set(loadingAtom, true)
+  set(ruleErrorAtom, '')
+  try {
+    const payload: {
+      botName?: string
+      kind: 'keyword' | 'regex'
+      category: 'secret' | 'pii'
+      pattern: string
+      label?: string
+      caseInsensitive: boolean
+    } = {
+      kind: read(ruleKindAtom),
+      category: read(ruleCategoryAtom),
+      pattern,
+      caseInsensitive: read(ruleCaseInsensitiveAtom)
+    }
+    if (scope !== GLOBAL_SCOPE) payload.botName = scope
+    const lbl = read(ruleLabelAtom).trim()
+    if (lbl) payload.label = lbl
+    const res = await plugin.request('guard.addCustomRule', payload)
+    set(summaryAtom, res.state)
+    if (!res.ok) {
+      set(ruleErrorAtom, res.error || 'Invalid custom rule.')
+    } else {
+      set(rulePatternAtom, '')
+      set(ruleLabelAtom, '')
+      set(ruleCaseInsensitiveAtom, false)
+      set(statusMsgAtom, `Added rule "${res.rule?.label ?? pattern}" to ${scope === GLOBAL_SCOPE ? 'Global' : scope}.`)
+    }
+  } catch (err) {
+    set(ruleErrorAtom, err instanceof Error ? err.message : String(err))
+  } finally {
+    set(loadingAtom, false)
+  }
+}
+
+async function handleRemoveRule(ruleId: string, scope: string) {
+  set(loadingAtom, true)
+  set(ruleErrorAtom, '')
+  try {
+    const payload: { botName?: string; ruleId: string } = { ruleId }
+    if (scope !== GLOBAL_SCOPE) payload.botName = scope
+    const res = await plugin.request('guard.removeCustomRule', payload)
+    set(summaryAtom, res.state)
+    set(statusMsgAtom, `Removed rule from ${scope === GLOBAL_SCOPE ? 'Global' : scope}.`)
+  } catch (err) {
+    set(ruleErrorAtom, err instanceof Error ? err.message : String(err))
+  } finally {
+    set(loadingAtom, false)
+  }
+}
+
 async function handleTestScan() {
   const text = read(scanInputAtom)
   if (!text.trim()) {
     set(scanResultAtom, null)
     return
   }
+  const botScope = read(scanBotAtom)
   try {
-    const res = await plugin.request('guard.testScan', { text })
+    const payload: { text: string; botName?: string } = { text }
+    if (botScope !== GLOBAL_SCOPE) payload.botName = botScope
+    const res = await plugin.request('guard.testScan', payload)
     set(scanResultAtom, res)
   } catch (err) {
     set(statusMsgAtom, err instanceof Error ? err.message : String(err))
@@ -148,7 +293,21 @@ export default function BotGuardPanel() {
   const loading = read(loadingAtom)
   const statusMsg = read(statusMsgAtom)
   const scanInput = read(scanInputAtom)
+  const scanBot = read(scanBotAtom)
   const scanResult = read(scanResultAtom)
+
+  const policyScope = read(policyScopeAtom)
+  const customBotInput = read(customBotInputAtom)
+  const polMode = read(polModeAtom)
+  const polStrict = read(polStrictAtom)
+  const polEmailMode = read(polEmailModeAtom)
+  const polDomains = read(polDomainsAtom)
+  const ruleKind = read(ruleKindAtom)
+  const ruleCategory = read(ruleCategoryAtom)
+  const rulePattern = read(rulePatternAtom)
+  const ruleLabel = read(ruleLabelAtom)
+  const ruleCI = read(ruleCaseInsensitiveAtom)
+  const ruleError = read(ruleErrorAtom)
 
   if (!summary && loading) {
     return (
@@ -168,6 +327,24 @@ export default function BotGuardPanel() {
   const stats = summary?.stats ?? { total: 0, blocked: 0, wouldBlock: 0, allowed: 0, lockedSessions: 0 }
   const memAlerts = summary?.memoryFindings ?? []
   const disclosure = summary?.targetPathsDisclosure ?? []
+  const policies = summary?.policies ?? { schemaVersion: 1, globalRules: [], botPolicies: {} }
+
+  const botNames = [...new Set([...bots.map((b) => b.name), ...Object.keys(policies.botPolicies)])].sort()
+  if (policyScope !== GLOBAL_SCOPE && !botNames.includes(policyScope)) {
+    botNames.push(policyScope)
+    botNames.sort()
+  }
+  const scopeOptions = [
+    { value: GLOBAL_SCOPE, label: 'Global (All Orca Bots)' },
+    ...botNames.map((n) => ({ value: n, label: `Bot: ${n}` }))
+  ]
+  const activeRules: CustomRule[] =
+    policyScope === GLOBAL_SCOPE
+      ? policies.globalRules
+      : policies.botPolicies[policyScope]?.customRules ?? []
+  const totalRuleCount =
+    policies.globalRules.length +
+    Object.values(policies.botPolicies).reduce((acc, p) => acc + (p.customRules?.length || 0), 0)
 
   return (
     <Stack gap="md">
@@ -207,12 +384,12 @@ export default function BotGuardPanel() {
                 memAlerts.length > 0
                   ? `${memAlerts.length} memory alert(s) found`
                   : hostEnabled
-                    ? `7-Layer DLP & PII Defense Active (v${summary?.version ?? '0.4.0'})`
-                    : `In-App Hooks Active (v${summary?.version ?? '0.4.0'}) — Host Integration Off`
+                    ? `7-Layer DLP & PII Defense Active (v${summary?.version ?? '0.5.0'})`
+                    : `In-App Hooks Active (v${summary?.version ?? '0.5.0'}) — Host Integration Off`
               }
             >
               <Text size="xs">
-                Engine: {summary?.engine ?? 'js-fallback'} | Scope: {summary?.config.scope ?? 'bots-only'} | PII: {summary?.config.piiStrictness ?? 'strict'} | Blocked: {stats.blocked} | Locked sessions: {stats.lockedSessions}
+                Engine: {summary?.engine ?? 'js-fallback'} | Scope: {summary?.config.scope ?? 'bots-only'} | Notify: {summary?.config.desktopNotifications ?? 'important-only'} | Custom rules: {totalRuleCount} | Blocked: {stats.blocked}
               </Text>
             </Callout>
 
@@ -220,7 +397,7 @@ export default function BotGuardPanel() {
               title="Host Integration (Opt-In)"
               description={
                 hostEnabled || hostInstalled
-                  ? 'Multi-agent global hooks, CLI shims, and ~/.orca/bots/* rules are installed.'
+                  ? 'Multi-agent global hooks, CLI shims, ~/.orca/bot-guard/policies/, and ~/.orca/bots/* rules are installed.'
                   : 'Off by default: zero files are written outside Orca unless you opt in below.'
               }
             >
@@ -309,6 +486,196 @@ export default function BotGuardPanel() {
           </Stack>
         </Tab>
 
+        <Tab value="policies" label="Policies" icon="layers">
+          <Stack gap="sm">
+            <Card
+              title="Target Scope"
+              description={
+                hostEnabled
+                  ? 'Stored outside bot folders in ~/.orca/bot-guard/policies/ (protected from agent access).'
+                  : 'Stored inside Orca private plugin storage (zero external writes while Host Integration is off).'
+              }
+            >
+              <Stack gap="xs">
+                <Select
+                  label="Policy scope"
+                  value={policyScope}
+                  options={scopeOptions}
+                  onChange={(v) => {
+                    set(policyScopeAtom, v)
+                    set(ruleErrorAtom, '')
+                    syncPolicyDraftFromSummary(summary, v)
+                  }}
+                />
+                <Row gap="xs" align="end">
+                  <Input
+                    label="Configure specific bot by name"
+                    placeholder="e.g. support-bot"
+                    value={customBotInput}
+                    onChange={(v) => set(customBotInputAtom, v)}
+                  />
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    onPress={() => {
+                      const nextBot = read(customBotInputAtom).trim()
+                      if (!nextBot || nextBot === GLOBAL_SCOPE) return
+                      set(policyScopeAtom, nextBot)
+                      set(customBotInputAtom, '')
+                      set(ruleErrorAtom, '')
+                      syncPolicyDraftFromSummary(summary, nextBot)
+                    }}
+                  >
+                    Select
+                  </Button>
+                </Row>
+              </Stack>
+            </Card>
+
+            {policyScope !== GLOBAL_SCOPE ? (
+              <Card
+                title={`Bot Overrides: ${policyScope}`}
+                description="Overrides inherit global defaults unless explicitly changed. Email domains can extend or replace global allowed domains."
+              >
+                <Stack gap="xs">
+                  <Select
+                    label="Protection mode"
+                    value={polMode}
+                    options={[
+                      { value: 'inherit', label: 'Inherit global' },
+                      { value: 'enforce', label: 'Enforce (Block leaks)' },
+                      { value: 'audit-only', label: 'Audit only (Log only)' }
+                    ]}
+                    onChange={(v) => set(polModeAtom, v as 'inherit' | 'enforce' | 'audit-only')}
+                  />
+                  <Select
+                    label="PII strictness"
+                    value={polStrict}
+                    options={[
+                      { value: 'inherit', label: 'Inherit global' },
+                      { value: 'strict', label: 'Strict' },
+                      { value: 'standard', label: 'Standard' }
+                    ]}
+                    onChange={(v) => set(polStrictAtom, v as 'inherit' | 'strict' | 'standard')}
+                  />
+                  <Select
+                    label="Email domain merge mode"
+                    value={polEmailMode}
+                    options={[
+                      { value: 'extend', label: 'Extend global allowlist' },
+                      { value: 'replace', label: 'Replace global allowlist (blank blocks all)' }
+                    ]}
+                    onChange={(v) => set(polEmailModeAtom, v as 'extend' | 'replace')}
+                  />
+                  <Input
+                    label="Bot allowed email domains"
+                    placeholder="e.g. corp.example.co.jp,partner.jp"
+                    value={polDomains}
+                    onChange={(v) => set(polDomainsAtom, v)}
+                  />
+                  <Row gap="xs" wrap>
+                    <Button size="xs" tone="accent" icon="check" disabled={loading} onPress={() => void handleSaveBotPolicy()}>
+                      Save Bot Policy
+                    </Button>
+                    <Button size="xs" variant="outline" disabled={loading} onPress={() => void handleResetBotPolicy()}>
+                      Reset Bot Policy
+                    </Button>
+                  </Row>
+                </Stack>
+              </Card>
+            ) : null}
+
+            <Card
+              title={policyScope === GLOBAL_SCOPE ? 'Global Custom NG Rules' : `Custom NG Rules for ${policyScope}`}
+              description="Additive: both Global and Bot rules apply together, including obfuscated (full-width, URL, Base64) text."
+            >
+              <Stack gap="xs">
+                {ruleError ? (
+                  <Callout tone="danger" title="Rule Error">
+                    <Text size="xs">{ruleError}</Text>
+                  </Callout>
+                ) : null}
+                <Row gap="xs" wrap>
+                  <Select
+                    label="Rule type"
+                    value={ruleKind}
+                    options={[
+                      { value: 'keyword', label: 'Keyword' },
+                      { value: 'regex', label: 'Regex (ReDoS-safe)' }
+                    ]}
+                    onChange={(v) => set(ruleKindAtom, v as 'keyword' | 'regex')}
+                  />
+                  <Select
+                    label="Category"
+                    value={ruleCategory}
+                    options={[
+                      { value: 'secret', label: 'Secret' },
+                      { value: 'pii', label: 'PII' }
+                    ]}
+                    onChange={(v) => set(ruleCategoryAtom, v as 'secret' | 'pii')}
+                  />
+                </Row>
+                <Input
+                  label="Pattern"
+                  placeholder={ruleKind === 'regex' ? 'e.g. CUST-\\d{8}' : 'e.g. Confidential-Project-X'}
+                  value={rulePattern}
+                  onChange={(v) => set(rulePatternAtom, v)}
+                />
+                <Input
+                  label="Redaction label"
+                  placeholder="e.g. CUSTOMER_ID"
+                  value={ruleLabel}
+                  onChange={(v) => set(ruleLabelAtom, v)}
+                />
+                <Checkbox
+                  label="Case-insensitive"
+                  checked={ruleCI}
+                  onChange={(v) => set(ruleCaseInsensitiveAtom, v)}
+                />
+                <Row gap="xs">
+                  <Button size="xs" icon="add" disabled={loading} onPress={() => void handleAddRule()}>
+                    Add Custom Rule
+                  </Button>
+                </Row>
+
+                {activeRules.length === 0 ? (
+                  <EmptyState
+                    title="No custom rules yet"
+                    description="Add keywords or ReDoS-safe regexes to block company-specific IDs or phrases."
+                    icon="layers"
+                  />
+                ) : (
+                  <Stack gap="xs">
+                    {activeRules.map((r) => (
+                      <Card key={r.id}>
+                        <Row justify="between" align="center" gap="xs" wrap>
+                          <Stack gap="none">
+                            <Row gap="xs" align="center">
+                              <Badge tone={r.category === 'secret' ? 'danger' : 'warning'}>{r.label}</Badge>
+                              <Text size="xs" muted>{r.kind}{r.caseInsensitive ? ' (i)' : ''}</Text>
+                            </Row>
+                            <Code>{r.pattern}</Code>
+                          </Stack>
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            tone="danger"
+                            icon="delete"
+                            disabled={loading}
+                            onPress={() => void handleRemoveRule(r.id, policyScope)}
+                          >
+                            Remove
+                          </Button>
+                        </Row>
+                      </Card>
+                    ))}
+                  </Stack>
+                )}
+              </Stack>
+            </Card>
+          </Stack>
+        </Tab>
+
         <Tab value="audit" label="Audit Log" icon="file-text">
           <Stack gap="sm">
             {recentAudit.length === 0 ? (
@@ -344,11 +711,20 @@ export default function BotGuardPanel() {
 
         <Tab value="scanner" label="Live Scanner" icon="search">
           <Stack gap="sm">
-            <Card title="Test Redaction" description="Verify secret & PII detection locally without storing input">
+            <Card title="Test Redaction" description="Verify secret, PII, obfuscation & custom rule detection locally">
               <Stack gap="xs">
+                <Select
+                  label="Simulate as Bot"
+                  value={scanBot}
+                  options={[
+                    { value: GLOBAL_SCOPE, label: 'Global policy only' },
+                    ...botNames.map((n) => ({ value: n, label: `Bot: ${n}` }))
+                  ]}
+                  onChange={(v) => set(scanBotAtom, v)}
+                />
                 <Textarea
                   label="Sample text"
-                  placeholder="Paste text to test secret/PII detection and redaction..."
+                  placeholder="Paste text to test secret/PII/custom-rule detection and redaction..."
                   rows={4}
                   value={scanInput}
                   onChange={(v) => set(scanInputAtom, v)}

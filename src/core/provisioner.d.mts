@@ -1,4 +1,5 @@
 import type { AuditRecord, AuditStats, GuardConfig } from './state-audit.mjs'
+import type { PolicyStore } from './policy.mjs'
 
 export interface BotContext {
   isBot: boolean
@@ -46,6 +47,7 @@ export interface HostSummary {
   targetPathsDisclosure: string[]
   guardDir: string
   config: GuardConfig
+  policies: PolicyStore
   hooks?: HookStatus[]
   hooksSynced?: HookStatus[]
   bots: BotInfo[]
@@ -78,8 +80,8 @@ export declare function downloadReleaseBinaryIfMissing(options?: {
   sha256Map?: Readonly<Record<string, string>>
   fetchFn?: (url: string) => Promise<Buffer>
 }): Promise<{ ok: boolean; engine: 'rust-native' | 'js-fallback'; nativeBinaryPath?: string; downloaded?: boolean; reason?: string }>
-export declare function listOrcaBots(homeDir?: string): BotInfo[]
-export declare function scanBotMemoryDir(botDir: string, config?: Partial<GuardConfig>): MemoryFinding[]
+export declare function listOrcaBots(homeDir?: string, policyStore?: PolicyStore): BotInfo[]
+export declare function scanBotMemoryDir(botDir: string, config?: Partial<GuardConfig> & { customRules?: import('./policy.mjs').CustomRule[] }): MemoryFinding[]
 export declare function provisionBotFolder(botDir: string, options?: { config?: Partial<GuardConfig> }): { ok: boolean; botDir: string }
 export declare function cleanBotFolder(botDir: string): { cleaned: boolean; removed: string[] }
 export declare function installRuntimeAndShims(options: { pluginRoot?: string; homeDir?: string }): { guardDir: string; runnerPath: string; shimsDir: string; nativeBinaryPath: string | null; engine: 'rust-native' | 'js-fallback' }

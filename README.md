@@ -39,10 +39,10 @@ Multi-layer DLP & PII defense-in-depth extension for **all current and future Or
 
 ```bash
 # 最新リリースタグからインストール（初回は承認フィンガープリントが返ります）
-orca plugin install muratataturo/orca-bot-guard@v0.4.0 --json
+orca plugin install muratataturo/orca-bot-guard@v0.5.0 --json
 
 # 表示された権限・公開元を確認した上で、返されたフィンガープリントで承認
-orca plugin install muratataturo/orca-bot-guard@v0.4.0 --approve <fingerprint> --json
+orca plugin install muratataturo/orca-bot-guard@v0.5.0 --approve <fingerprint> --json
 
 # アップデート（バージョン管理）
 orca plugin update muratataturo.bot-guard --json
@@ -65,6 +65,7 @@ orca plugin update muratataturo.bot-guard --json
 | `piiStrictness` | `strict` | `strict`（文脈なしの 12 桁マイナンバー候補も検査）/ `standard`（ハイフンまたは近傍語必須） |
 | `allowedEmailDomains` | `example.com,example.org,users.noreply.github.com` | 誤検知防止用の許可メールドメイン |
 | `autoLockdownThreshold` | `2` | 同一セッション内で拒否がこの回数に達すると外部送信をロックダウン |
+| `desktopNotifications` | `important-only` | 遮断時のデスクトップ通知（`important-only` / `all-blocks` / `off`、30秒クールダウン、生データゼロ） |
 
 ---
 
@@ -89,7 +90,7 @@ npm test                  # JS + Rust パリティ E2E テスト実行
 npm run validate          # orca plugin validate
 npm run plugin-test       # orca plugin test（Panel + Worker + Core + Rust）
 npm run check             # orca plugin check（全パネルシナリオ描画検証）
-node scripts/release.mjs 0.4.0 --tag  # バージョン同期更新（manifest/package/version/Cargo.toml）・全検証・タグ作成
+node scripts/release.mjs 0.5.0 --tag  # バージョン同期更新（manifest/package/version/Cargo.toml）・全検証・タグ作成
 ```
 
 ## License

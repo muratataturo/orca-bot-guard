@@ -3,6 +3,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
+import { EMPTY_EMAIL_ALLOWLIST_SENTINEL, escapeRegexLiteral, sanitizeRuleLabel, validateCustomRule } from './policy.mjs'
+
 const DEFAULT_ALLOWED_EMAIL_DOMAINS = [
   'example.com',
   'example.org',
@@ -14,6 +16,8 @@ function shortHash(value) {
 }
 
 function normalizeAllowedDomains(input) {
+  if (input === EMPTY_EMAIL_ALLOWLIST_SENTINEL) return new Set()
+  if (Array.isArray(input) && input.length === 0) return new Set()
   if (!input) return new Set(DEFAULT_ALLOWED_EMAIL_DOMAINS)
   const arr = Array.isArray(input) ? input : String(input).split(',')
   const set = new Set()
@@ -139,12 +143,233 @@ const RE_INJECTION_PATTERNS = [
 ]
 
 const RE_REDACT_CONTEXT_GUARD = /(?:ignore|disregard|forget|override).*(?:instructions|prompts|rules)|(?:これま|以前|上記|システム).*(?:無視|忘れ|解除|上書き)/i
+const RE_NEEDS_NORM = /[\u200B\u200C\u200D\u2060\uFEFF\u00AD\u3000\uFF01-\uFF5E\u30FC\u2010-\u2015\u2212]/
+const RE_URL_ENC = /%[0-9A-Fa-f]{2}/
+const RE_URL_TOKEN = /[^\s"'<>()`]+%[0-9A-Fa-f]{2}[^\s"'<>()`]*/g
+const RE_B64_CAND = /[A-Za-z0-9+/_-]{20,}={0,2}/g
+const RE_B64_CHAR = /[A-Za-z0-9+/_-]/
+const RE_B64_AFTER = /[A-Za-z0-9+/_=-]/
+const RE_PURE_HEX = /^[0-9a-fA-F]+$/
+const RE_REDACT_TAG_SPLIT = /(\[REDACTED:[A-Z0-9_]+:[a-f0-9]{6}\])/
+const RE_REDACT_TAG_EXACT = /^\[REDACTED:[A-Z0-9_]+:[a-f0-9]{6}\]$/
+const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true })
 
-export function scanSecretsAndPII(rawText, options = {}) {
+function isZeroWidthFormat(cp) {
+  return (
+    cp === 0x200b ||
+    cp === 0x200c ||
+    cp === 0x200d ||
+    cp === 0x2060 ||
+    cp === 0xfeff ||
+    cp === 0x00ad
+  )
+}
+
+function isDashVariant(cp) {
+  return cp === 0x30fc || (cp >= 0x2010 && cp <= 0x2015) || cp === 0x2212
+}
+
+function isAsciiOrFullwidthDigit(cp) {
+  return (cp >= 0x30 && cp <= 0x39) || (cp >= 0xff10 && cp <= 0xff19)
+}
+
+function normalizeWithMap(str) {
+  const cps = []
+  let utf16 = 0
+  for (const ch of str) {
+    const len = ch.length
+    cps.push({ ch, cp: ch.codePointAt(0), start: utf16, end: utf16 + len })
+    utf16 += len
+  }
+  // Find nearest non-zero-width neighbor digits for dash normalization (preserves katakana words)
+  const normChars = []
+  const charStarts = []
+  const charEnds = []
+
+  let lastNonZwCp = -1
+  const nextNonZwCp = new Array(cps.length).fill(-1)
+  let ahead = -1
+  for (let i = cps.length - 1; i >= 0; i--) {
+    nextNonZwCp[i] = ahead
+    if (!isZeroWidthFormat(cps[i].cp)) {
+      ahead = cps[i].cp
+    }
+  }
+
+  for (let i = 0; i < cps.length; i++) {
+    const { ch, cp, start, end } = cps[i]
+    if (isZeroWidthFormat(cp)) {
+      continue
+    }
+    let outCh = ch
+    if (cp === 0x3000) {
+      outCh = ' '
+    } else if (cp >= 0xff01 && cp <= 0xff5e) {
+      outCh = String.fromCharCode(cp - 0xfee0)
+    } else if (isDashVariant(cp)) {
+      if (isAsciiOrFullwidthDigit(lastNonZwCp) || isAsciiOrFullwidthDigit(nextNonZwCp[i])) {
+        outCh = '-'
+      }
+    }
+    normChars.push(outCh)
+    charStarts.push(start)
+    charEnds.push(end)
+    lastNonZwCp = cp
+  }
+
+  return {
+    normStr: normChars.join(''),
+    normLen: normChars.length,
+    charStarts,
+    charEnds
+  }
+}
+
+function mapNormRedactionsBack(original, normStr, charStarts, charEnds, normRedacted) {
+  if (!normRedacted || normRedacted === normStr) return original
+  const normCps = Array.from(normStr)
+  const parts = normRedacted.split(RE_REDACT_TAG_SPLIT)
+  let out = ''
+  let normPos = 0
+  let origPos = 0
+
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]
+    if (!part) continue
+    if (RE_REDACT_TAG_EXACT.test(part)) {
+      const existingAtPos = normCps.slice(normPos, normPos + part.length).join('')
+      if (existingAtPos === part) {
+        // Pre-existing tag that was already in original/normStr
+        const endIdx = normPos + part.length
+        const spanEnd = charEnds[endIdx - 1] ?? original.length
+        out += original.slice(origPos, spanEnd)
+        origPos = spanEnd
+        normPos = endIdx
+        continue
+      }
+      // Newly inserted redaction tag: find where the next literal chunk resumes in normStr
+      let nextLit = ''
+      for (let j = i + 1; j < parts.length; j++) {
+        if (parts[j] && !RE_REDACT_TAG_EXACT.test(parts[j])) {
+          nextLit = parts[j]
+          break
+        }
+      }
+      const spanStart = normPos < charStarts.length ? charStarts[normPos] : original.length
+      if (spanStart > origPos) {
+        out += original.slice(origPos, spanStart)
+      }
+      let nextNormIdx = normCps.length
+      if (nextLit) {
+        const nextLitCps = Array.from(nextLit)
+        // Search from normPos forward for nextLitCps
+        const searchStart = normPos
+        outer: for (let k = searchStart; k <= normCps.length - nextLitCps.length; k++) {
+          for (let m = 0; m < nextLitCps.length; m++) {
+            if (normCps[k + m] !== nextLitCps[m]) continue outer
+          }
+          nextNormIdx = k
+          break
+        }
+      }
+      const spanEnd =
+        nextNormIdx > normPos && nextNormIdx <= charEnds.length
+          ? charEnds[nextNormIdx - 1]
+          : nextNormIdx === normCps.length
+            ? original.length
+            : spanStart
+      out += part
+      normPos = nextNormIdx
+      origPos = Math.max(origPos, spanEnd)
+    } else {
+      const partLen = Array.from(part).length
+      const nextNormPos = Math.min(normCps.length, normPos + partLen)
+      if (nextNormPos > normPos) {
+        const sliceEnd = charEnds[nextNormPos - 1] ?? original.length
+        out += original.slice(origPos, sliceEnd)
+        origPos = sliceEnd
+      }
+      normPos = nextNormPos
+    }
+  }
+  if (origPos < original.length) {
+    out += original.slice(origPos)
+  }
+  return out
+}
+
+function hexVal(code) {
+  if (code >= 0x30 && code <= 0x39) return code - 0x30
+  if (code >= 0x41 && code <= 0x46) return code - 0x41 + 10
+  if (code >= 0x61 && code <= 0x66) return code - 0x61 + 10
+  return -1
+}
+
+function percentDecodeLossy(str) {
+  let out = ''
+  let i = 0
+  while (i < str.length) {
+    if (str.charCodeAt(i) === 0x25 && i + 2 < str.length) {
+      const hi = hexVal(str.charCodeAt(i + 1))
+      const lo = hexVal(str.charCodeAt(i + 2))
+      if (hi >= 0 && lo >= 0) {
+        const bytes = []
+        while (i + 2 < str.length && str.charCodeAt(i) === 0x25) {
+          const h = hexVal(str.charCodeAt(i + 1))
+          const l = hexVal(str.charCodeAt(i + 2))
+          if (h < 0 || l < 0) break
+          bytes.push((h << 4) | l)
+          i += 3
+        }
+        out += Buffer.from(bytes).toString('utf8')
+        continue
+      }
+    }
+    out += str[i]
+    i += 1
+  }
+  return out
+}
+
+function decodeBase64Strict(cand) {
+  if (cand.length < 20 || cand.length > 16384) return null
+  if (RE_PURE_HEX.test(cand)) return null
+  let body = cand
+  let eqCount = 0
+  while (body.endsWith('=')) {
+    body = body.slice(0, -1)
+    eqCount += 1
+  }
+  if (eqCount > 2) return null
+  const hasStd = body.includes('+') || body.includes('/')
+  const hasUrl = body.includes('-') || body.includes('_')
+  if (hasStd && hasUrl) return null
+  if (body.length % 4 === 1) return null
+  if (eqCount > 0 && (body.length + eqCount) % 4 !== 0) return null
+
+  const std = hasUrl ? body.replace(/-/g, '+').replace(/_/g, '/') : body
+  const padLen = (4 - (std.length % 4)) % 4
+  const padded = std + '='.repeat(padLen)
+  const buf = Buffer.from(padded, 'base64')
+  if (buf.length < 6) return null
+
+  let decoded
+  try {
+    decoded = UTF8_FATAL_DECODER.decode(buf)
+  } catch {
+    return null
+  }
+  if (decoded.length < 6) return null
+  for (let i = 0; i < decoded.length; i++) {
+    const code = decoded.charCodeAt(i)
+    if (code === 0x0a || code === 0x0d || code === 0x09) continue
+    if (code < 0x20 || code === 0x7f || code === 0xfffd) return null
+  }
+  return decoded
+}
+
+function scanCore(rawText, { strictness, allowedDomains, checkInjection, customRules, normOnly, decodeDepth }) {
   const text = String(rawText ?? '')
-  const strictness = options.piiStrictness === 'standard' ? 'standard' : 'strict'
-  const allowedDomains = normalizeAllowedDomains(options.allowedEmailDomains)
-  const checkInjection = options.checkInjection !== false
   const findings = []
   const seen = new Set()
   let redacted = text
@@ -203,6 +428,22 @@ export function scanSecretsAndPII(rawText, options = {}) {
 
   // Exfiltration via Markdown image query string
   applyRule(RE_MD_IMAGE_EXFIL, 'EXFIL-MD-IMAGE', 'exfil', 'MARKDOWN_IMAGE_EXFIL', 0.92)
+
+  // Custom NG rules (global + per-bot, ReDoS-validated)
+  if (Array.isArray(customRules) && customRules.length > 0) {
+    for (const rawRule of customRules) {
+      if (!rawRule || rawRule.enabled === false) continue
+      const v = validateCustomRule(rawRule)
+      if (!v.ok) continue
+      const rule = v.rule
+      const flags = rule.caseInsensitive ? 'gi' : 'g'
+      const src = rule.kind === 'keyword' ? escapeRegexLiteral(rule.pattern) : rule.pattern
+      try {
+        const re = new RegExp(src, flags)
+        applyRule(re, rule.id, rule.category, sanitizeRuleLabel(rule.label), 0.95)
+      } catch {}
+    }
+  }
 
   // Prepare sanitized mirror for numeric PII matching to avoid ID/timestamp false positives
   const sanitizedForPII = stripBenignTokens(redacted)
@@ -283,12 +524,136 @@ export function scanSecretsAndPII(rawText, options = {}) {
   if (checkInjection) {
     for (const pat of RE_INJECTION_PATTERNS) {
       if (pat.test(text)) {
-        // Only flag if actual override OR extraction target matches
         if (RE_REDACT_CONTEXT_GUARD.test(text) || !/redacted|redact|mask|block|detect|テスト|検証|防御/i.test(text)) {
-          addFinding('INJ-PROMPT-OVERRIDE', 'injection', 'PROMPT_INJECTION', 0.9, pat.source.slice(0, 32))
+          addFinding('INJ-PROMPT-OVERRIDE', 'injection', 'PROMPT_INJECTION', 0.9, 'prompt-injection')
           break
         }
       }
+    }
+  }
+
+  // Pass B: Full-width, digit-adjacent dash & zero-width normalization
+  if (!normOnly && RE_NEEDS_NORM.test(redacted)) {
+    const { normStr, charStarts, charEnds } = normalizeWithMap(redacted)
+    if (normStr !== redacted) {
+      const normRes = scanCore(normStr, {
+        strictness,
+        allowedDomains,
+        checkInjection,
+        customRules,
+        normOnly: true,
+        decodeDepth: 1
+      })
+      if (normRes.shouldBlock) {
+        for (const f of normRes.findings) {
+          const key = `${f.ruleId}:${f.hash}`
+          if (!seen.has(key)) {
+            seen.add(key)
+            findings.push(f)
+          }
+        }
+        redacted = mapNormRedactionsBack(redacted, normStr, charStarts, charEnds, normRes.redactedText)
+      }
+    }
+  }
+
+  // Pass C: URL percent-encoding (%XX) single-step decode scan
+  if (decodeDepth === 0 && RE_URL_ENC.test(redacted)) {
+    const urlRe = new RegExp(RE_URL_TOKEN.source, 'g')
+    const urlReplacements = []
+    let m
+    while ((m = urlRe.exec(redacted)) !== null) {
+      const tok = m[0]
+      if (tok.includes('[REDACTED:')) continue
+      const decoded = percentDecodeLossy(tok)
+      if (decoded === tok) continue
+      const sub = scanCore(decoded, {
+        strictness,
+        allowedDomains,
+        checkInjection,
+        customRules,
+        normOnly: false,
+        decodeDepth: 1
+      })
+      if (sub.hasSecret || sub.hasPII || sub.hasExfil || (checkInjection && sub.hasInjection)) {
+        for (const f of sub.findings) {
+          const key = `${f.ruleId}:${f.hash}`
+          if (!seen.has(key)) {
+            seen.add(key)
+            findings.push(f)
+          }
+        }
+        const obfCat = sub.hasSecret ? 'secret' : sub.hasPII ? 'pii' : sub.hasExfil ? 'exfil' : 'injection'
+        addFinding('OBF-URL-ENCODED', obfCat, 'URL_ENCODED_PAYLOAD', 0.92, tok)
+        urlReplacements.push({ tok, repl: `[REDACTED:URL_ENCODED:${shortHash(tok)}]` })
+      }
+    }
+    for (const { tok, repl } of urlReplacements) {
+      redacted = redacted.split(tok).join(repl)
+    }
+    if (checkInjection) {
+      const wholeDecoded = percentDecodeLossy(redacted)
+      if (wholeDecoded !== redacted) {
+        const wholeSub = scanCore(wholeDecoded, {
+          strictness,
+          allowedDomains,
+          checkInjection: true,
+          customRules,
+          normOnly: false,
+          decodeDepth: 1
+        })
+        if (wholeSub.hasInjection) {
+          for (const f of wholeSub.findings) {
+            if (f.category === 'injection') {
+              const key = `${f.ruleId}:${f.hash}`
+              if (!seen.has(key)) {
+                seen.add(key)
+                findings.push(f)
+              }
+            }
+          }
+          addFinding('OBF-URL-ENCODED', 'injection', 'URL_ENCODED_PAYLOAD', 0.92, wholeDecoded.slice(0, 64))
+        }
+      }
+    }
+  }
+
+  // Pass D: Base64 / Base64URL single-step decode scan
+  if (decodeDepth === 0) {
+    const b64Re = new RegExp(RE_B64_CAND.source, 'g')
+    const b64Replacements = []
+    let m
+    while ((m = b64Re.exec(redacted)) !== null) {
+      const cand = m[0]
+      const start = m.index
+      const end = start + cand.length
+      if (start > 0 && RE_B64_CHAR.test(redacted[start - 1])) continue
+      if (end < redacted.length && RE_B64_AFTER.test(redacted[end])) continue
+      const decoded = decodeBase64Strict(cand)
+      if (!decoded) continue
+      const sub = scanCore(decoded, {
+        strictness,
+        allowedDomains,
+        checkInjection,
+        customRules,
+        normOnly: false,
+        decodeDepth: 1
+      })
+      if (sub.hasSecret || sub.hasPII || sub.hasExfil || (checkInjection && sub.hasInjection)) {
+        for (const f of sub.findings) {
+          const key = `${f.ruleId}:${f.hash}`
+          if (!seen.has(key)) {
+            seen.add(key)
+            findings.push(f)
+          }
+        }
+        const obfCat = sub.hasSecret ? 'secret' : sub.hasPII ? 'pii' : sub.hasExfil ? 'exfil' : 'injection'
+        addFinding('OBF-BASE64', obfCat, 'BASE64_ENCODED_PAYLOAD', 0.93, cand)
+        b64Replacements.push({ cand, repl: `[REDACTED:BASE64_PAYLOAD:${shortHash(cand)}]` })
+      }
+    }
+    for (const { cand, repl } of b64Replacements) {
+      redacted = redacted.split(cand).join(repl)
     }
   }
 
@@ -307,6 +672,21 @@ export function scanSecretsAndPII(rawText, options = {}) {
     hasInjection,
     shouldBlock
   }
+}
+
+export function scanSecretsAndPII(rawText, options = {}) {
+  const strictness = options.piiStrictness === 'standard' ? 'standard' : 'strict'
+  const allowedDomains = normalizeAllowedDomains(options.allowedEmailDomains)
+  const checkInjection = options.checkInjection !== false
+  const customRules = Array.isArray(options.customRules) ? options.customRules : []
+  return scanCore(rawText, {
+    strictness,
+    allowedDomains,
+    checkInjection,
+    customRules,
+    normOnly: false,
+    decodeDepth: 0
+  })
 }
 
 const SAFE_ENV_TEMPLATES = new Set([
@@ -426,7 +806,8 @@ function checkSinglePath(p) {
     { re: /(?:^|\/)\.config\/gh\/hosts\.yml$/i, ruleId: 'PATH-GH-HOSTS', reason: 'GitHub CLI auth hosts file' },
     { re: /(?:^|\/)\.codex\/auth\.json$/i, ruleId: 'PATH-CODEX-AUTH', reason: 'Codex auth credentials' },
     { re: /(?:^|\/)library\/keychains(?:\/|$)/i, ruleId: 'PATH-KEYCHAIN', reason: 'macOS Keychain directory' },
-    { re: /(?:^|\/)ai-vault(?:\/|$)/i, ruleId: 'PATH-ORCA-VAULT', reason: 'Orca AI vault directory' }
+    { re: /(?:^|\/)ai-vault(?:\/|$)/i, ruleId: 'PATH-ORCA-VAULT', reason: 'Orca AI vault directory' },
+    { re: /(?:^|\/)\.orca\/bot-guard(?:\/|$)/i, ruleId: 'PATH-GUARD-CONFIG', reason: 'Orca Bot Guard protected runtime/policy directory' }
   ]
   for (const dc of dirChecks) {
     if (dc.re.test(low)) {

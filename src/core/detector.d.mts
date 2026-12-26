@@ -1,3 +1,5 @@
+import type { CustomRule } from './policy.mjs'
+
 export interface GuardFinding {
   ruleId: string
   category: 'secret' | 'pii' | 'exfil' | 'injection' | 'path' | 'lockdown' | 'egress'
@@ -10,6 +12,7 @@ export interface ScanOptions {
   piiStrictness?: 'strict' | 'standard'
   allowedEmailDomains?: string | string[]
   checkInjection?: boolean
+  customRules?: CustomRule[]
 }
 
 export interface ScanResult {

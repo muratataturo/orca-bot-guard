@@ -10,7 +10,8 @@ export const DEFAULT_CONFIG = {
   scope: 'bots-only',
   piiStrictness: 'strict',
   allowedEmailDomains: 'example.com,example.org,users.noreply.github.com',
-  autoLockdownThreshold: 2
+  autoLockdownThreshold: 2,
+  desktopNotifications: 'important-only'
 }
 
 export function getHomeDir(overrideHome) {
@@ -51,7 +52,11 @@ export function loadConfig(homeDir) {
       mode: parsed.mode === 'audit-only' ? 'audit-only' : 'enforce',
       scope: parsed.scope === 'all-workspaces' ? 'all-workspaces' : 'bots-only',
       piiStrictness: parsed.piiStrictness === 'standard' ? 'standard' : 'strict',
-      autoLockdownThreshold: Math.max(1, Math.min(10, Number(parsed.autoLockdownThreshold) || 2))
+      autoLockdownThreshold: Math.max(1, Math.min(10, Number(parsed.autoLockdownThreshold) || 2)),
+      desktopNotifications:
+        parsed.desktopNotifications === 'all-blocks' || parsed.desktopNotifications === 'off'
+          ? parsed.desktopNotifications
+          : 'important-only'
     }
   } catch {
     return { ...DEFAULT_CONFIG }

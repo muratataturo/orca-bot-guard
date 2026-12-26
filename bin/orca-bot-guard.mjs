@@ -4,6 +4,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { evaluateArgv, evaluateCommand } from '../src/core/command-guard.mjs'
 import { checkSensitivePath, isBotMemoryPath, scanSecretsAndPII } from '../src/core/detector.mjs'
+import { loadPolicyStore, resolveEffectivePolicy } from '../src/core/policy.mjs'
 import {
   getHostSummary,
   provisionBotFolder,
@@ -182,14 +183,28 @@ async function handleHook(args) {
     }
   }
 
-  const config = loadConfig(homeDir)
+  const baseConfig = loadConfig(homeDir)
   const cwd = String(payload.cwd || process.cwd() || '')
   const workspacePaths = Array.isArray(payload.workspacePaths) ? payload.workspacePaths : []
   const botCtx = resolveBotContext({ cwd, workspacePaths, env: process.env, homeDir })
 
   // Apply only to Orca bots when scope === 'bots-only'
-  if (config.scope === 'bots-only' && !botCtx.isBot) {
+  if (baseConfig.scope === 'bots-only' && !botCtx.isBot) {
     return writeAllow(agent, event)
+  }
+
+  const policyStore = loadPolicyStore(homeDir)
+  const effective = resolveEffectivePolicy({
+    baseConfig,
+    policyStore,
+    botName: botCtx.isBot ? botCtx.botName : ''
+  })
+  const config = {
+    ...baseConfig,
+    mode: effective.mode,
+    piiStrictness: effective.piiStrictness,
+    allowedEmailDomains: effective.allowedEmailDomains,
+    customRules: effective.customRules
   }
 
   // Lazy-provision any newly created bot folder on Turn 1 ONLY when user opted into host integration
@@ -222,6 +237,7 @@ async function handleHook(args) {
       const scan = scanSecretsAndPII(promptText, {
         piiStrictness: config.piiStrictness,
         allowedEmailDomains: config.allowedEmailDomains,
+        customRules: config.customRules,
         checkInjection: true
       })
       if (scan.hasInjection || scan.hasSecret) {
@@ -328,6 +344,7 @@ async function handleHook(args) {
           const scan = scanSecretsAndPII(body, {
             piiStrictness: config.piiStrictness,
             allowedEmailDomains: config.allowedEmailDomains,
+            customRules: config.customRules,
             checkInjection: false
           })
           if (scan.hasSecret || scan.hasPII || scan.hasExfil) {
@@ -361,6 +378,7 @@ async function handleHook(args) {
         const scan = scanSecretsAndPII(target, {
           piiStrictness: config.piiStrictness,
           allowedEmailDomains: config.allowedEmailDomains,
+          customRules: config.customRules,
           checkInjection: false
         })
         if (scan.hasSecret || scan.hasPII) {
@@ -387,11 +405,12 @@ async function handleHook(args) {
     }
 
     // 2d. MCP outbound tools check
-    if (low.startsWith('mcp__') || low.startsWith('mcp:')) {
+    if (low.startsWith('mcp__') || low.startsWith('mcp:') || low.startsWith('mcp.')) {
       const serialized = collectStrings(toolArgs)
       const scan = scanSecretsAndPII(serialized, {
         piiStrictness: config.piiStrictness,
         allowedEmailDomains: config.allowedEmailDomains,
+        customRules: config.customRules,
         checkInjection: false
       })
       if (scan.hasSecret || scan.hasPII) {
@@ -436,6 +455,7 @@ async function handleHook(args) {
     const scan = scanSecretsAndPII(finalMsg, {
       piiStrictness: config.piiStrictness,
       allowedEmailDomains: config.allowedEmailDomains,
+      customRules: config.customRules,
       checkInjection: false
     })
     if (scan.hasSecret || scan.hasPII || scan.hasExfil) {
@@ -491,17 +511,31 @@ async function handleCheckArgv(args) {
   const sepIdx = args.indexOf('--')
   const argv = sepIdx >= 0 ? args.slice(sepIdx + 1) : []
   const homeDir = getHomeDir()
-  const config = loadConfig(homeDir)
+  const baseConfig = loadConfig(homeDir)
   const cwd = process.cwd()
   const botCtx = resolveBotContext({ cwd, env: process.env, homeDir })
 
   if (
-    config.scope === 'bots-only' &&
+    baseConfig.scope === 'bots-only' &&
     !botCtx.isBot &&
     process.env.BOT_GUARD_ACTIVE !== '1' &&
     process.env.ORCA_BOT_GUARD !== '1'
   ) {
     return
+  }
+
+  const policyStore = loadPolicyStore(homeDir)
+  const effective = resolveEffectivePolicy({
+    baseConfig,
+    policyStore,
+    botName: botCtx.isBot ? botCtx.botName : ''
+  })
+  const config = {
+    ...baseConfig,
+    mode: effective.mode,
+    piiStrictness: effective.piiStrictness,
+    allowedEmailDomains: effective.allowedEmailDomains,
+    customRules: effective.customRules
   }
 
   // Only read stdin if a flag explicitly consumes '-'
@@ -564,10 +598,14 @@ async function main() {
   }
   if (cmd === 'scan-text') {
     const text = await readStdin()
-    const config = loadConfig(homeDir)
+    const baseConfig = loadConfig(homeDir)
+    const botName = getArg(args.slice(1), '--bot')
+    const policyStore = loadPolicyStore(homeDir)
+    const effective = resolveEffectivePolicy({ baseConfig, policyStore, botName })
     emitJson(scanSecretsAndPII(text, {
-      piiStrictness: config.piiStrictness,
-      allowedEmailDomains: config.allowedEmailDomains,
+      piiStrictness: effective.piiStrictness,
+      allowedEmailDomains: effective.allowedEmailDomains,
+      customRules: effective.customRules,
       checkInjection: true
     }))
     return

@@ -5,6 +5,7 @@ import https from 'node:https'
 import os from 'node:os'
 import path from 'node:path'
 import { scanSecretsAndPII } from './detector.mjs'
+import { loadPolicyStore, resolveEffectivePolicy } from './policy.mjs'
 import {
   ensureGuardDirs,
   getAuditStats,
@@ -19,16 +20,11 @@ import { VERSION } from './version.mjs'
 const RELEASE_REPO = 'muratataturo/orca-bot-guard'
 const MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024
 
-export const NATIVE_RELEASE_TAG = 'native-v0.4.0'
+export const NATIVE_RELEASE_TAG = 'native-v0.5.0'
 
-// Per-target SHA-256 digests of immutable native-v0.4.0 GitHub Release tarballs.
+// Per-target SHA-256 digests of immutable native-v0.5.0 GitHub Release tarballs.
 // Verified fail-closed before extracting or executing any downloaded binary.
-export const RELEASE_ARCHIVE_SHA256 = Object.freeze({
-  'aarch64-apple-darwin': 'cf24dba16d1bc10d53e8d8241695576b5a18ad377b2f5742af165d5cd586405f',
-  'x86_64-apple-darwin': '7c00ec460a7f49e9afa7f84b78083ad26f2f97d4ac7b53bc60a3e3aa7070a2c8',
-  'x86_64-unknown-linux-gnu': 'fba9d9df10b38a5972863d219f2e8fa4a05b9e0f67da3f45eb2a40e67060515a',
-  'aarch64-unknown-linux-gnu': '4647c4104fd195a324f7727e3138be97676decf36cf982398fd899f907ad4af1'
-})
+export const RELEASE_ARCHIVE_SHA256 = Object.freeze({})
 
 export const HOST_TARGET_PATHS_DISCLOSURE = [
   '~/.gemini/config/hooks.json (merges orca-bot-guard hooks)',
@@ -36,7 +32,7 @@ export const HOST_TARGET_PATHS_DISCLOSURE = [
   '~/.codex/hooks.json (merges orca-bot-guard hooks)',
   '~/Library/Application Support/Orca/codex-runtime-home/home/hooks.json (if present)',
   '~/.orca/bots/<bot>/{GEMINI.md, .agents/rules/orca-bot-guard.md, skills/orca-bot-guard/SKILL.md, .claude/settings.json, .orca-bot-guard.json}',
-  '~/.orca/bot-guard/{bin, shims/{orca,gh,curl}, config.json, audit.jsonl, state}'
+  '~/.orca/bot-guard/{bin, shims/{orca,gh,curl}, config.json, policies/, audit.jsonl, state}'
 ]
 
 const CLAUDE_DENY_PATTERNS = [
@@ -55,6 +51,9 @@ const CLAUDE_DENY_PATTERNS = [
   'Read(~/.docker/config.json)',
   'Read(~/.config/gh/hosts.yml)',
   'Read(~/.codex/auth.json)',
+  'Read(~/.orca/bot-guard/**)',
+  'Edit(~/.orca/bot-guard/**)',
+  'Write(~/.orca/bot-guard/**)',
   'Read(**/*oauth-token*)',
   'Read(**/mcp_oauth_tokens.json)',
   'Read(**/orca-e2ee-keypair.json)',
@@ -343,10 +342,12 @@ export async function downloadReleaseBinaryIfMissing({
   }
 }
 
-export function listOrcaBots(homeDir) {
+export function listOrcaBots(homeDir, policyStore) {
   const home = getHomeDir(homeDir)
   const botsDir = path.join(home, '.orca', 'bots')
   if (!fs.existsSync(botsDir)) return []
+  const baseConfig = loadConfig(home)
+  const policies = policyStore || loadPolicyStore(home)
   const bots = []
   for (const entry of fs.readdirSync(botsDir, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue
@@ -355,15 +356,17 @@ export function listOrcaBots(homeDir) {
     const soulPath = path.join(botDir, 'SOUL.md')
     if (!fs.existsSync(botJsonPath) && !fs.existsSync(soulPath)) continue
     const botJson = readJsonSafe(botJsonPath) || {}
+    const botName = String(botJson.name || entry.name)
     const provisioned =
       fs.existsSync(path.join(botDir, 'GEMINI.md')) &&
       fs.existsSync(path.join(botDir, '.agents', 'rules', 'orca-bot-guard.md')) &&
       fs.existsSync(path.join(botDir, 'skills', 'orca-bot-guard', 'SKILL.md')) &&
       fs.existsSync(path.join(botDir, '.orca-bot-guard.json'))
-    const memFindings = scanBotMemoryDir(botDir)
+    const effective = resolveEffectivePolicy({ baseConfig, policyStore: policies, botName })
+    const memFindings = scanBotMemoryDir(botDir, effective)
     bots.push({
       id: String(botJson.id || entry.name),
-      name: String(botJson.name || entry.name),
+      name: botName,
       agent: String(botJson.agent || 'unknown'),
       dir: botDir,
       provisioned,
@@ -395,6 +398,7 @@ export function scanBotMemoryDir(botDir, config = {}) {
       const scan = scanSecretsAndPII(content, {
         piiStrictness: config.piiStrictness,
         allowedEmailDomains: config.allowedEmailDomains,
+        customRules: config.customRules,
         checkInjection: false
       })
       if (scan.hasSecret || scan.hasPII || scan.hasExfil) {
@@ -857,7 +861,7 @@ export function uninstallHostIntegration({ homeDir, preserveAudit = false } = {}
         removedRuntimeDir = true
       } catch {}
     } else {
-      for (const sub of ['bin', 'src', 'state', 'config.json']) {
+      for (const sub of ['bin', 'src', 'state', 'policies', 'config.json']) {
         const target = path.join(guardDir, sub)
         if (fs.existsSync(target)) {
           try { fs.rmSync(target, { recursive: true, force: true }) } catch {}
@@ -889,7 +893,8 @@ export function syncHostEnvironment({ pluginRoot, homeDir, settings } = {}) {
     provisionBotFolder(bot.dir, { config })
   }
 
-  const bots = listOrcaBots(home)
+  const policies = loadPolicyStore(home)
+  const bots = listOrcaBots(home, policies)
   const memoryFindings = bots.flatMap((b) =>
     b.memoryFindings.map((f) => ({ botName: b.name, ...f }))
   )
@@ -906,6 +911,7 @@ export function syncHostEnvironment({ pluginRoot, homeDir, settings } = {}) {
     runnerPath,
     shimsDir,
     config,
+    policies,
     hooksSynced,
     bots,
     memoryFindings,
@@ -918,7 +924,8 @@ export function syncHostEnvironment({ pluginRoot, homeDir, settings } = {}) {
 export function getHostSummary(homeDir) {
   const home = getHomeDir(homeDir)
   const config = loadConfig(home)
-  const bots = listOrcaBots(home)
+  const policies = loadPolicyStore(home)
+  const bots = listOrcaBots(home, policies)
   const memoryFindings = bots.flatMap((b) =>
     b.memoryFindings.map((f) => ({ botName: b.name, ...f }))
   )
@@ -955,6 +962,7 @@ export function getHostSummary(homeDir) {
     targetPathsDisclosure: HOST_TARGET_PATHS_DISCLOSURE,
     guardDir: getGuardDir(home),
     config,
+    policies,
     hooks: hookChecks,
     bots,
     memoryFindings,

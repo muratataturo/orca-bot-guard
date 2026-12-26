@@ -16,8 +16,20 @@ import {
   type UninstallResult
 } from './core/provisioner.mjs'
 import {
+  createEmptyPolicyStore,
+  loadPolicyStore,
+  mergePolicyStores,
+  normalizeBotPolicy,
+  resolveEffectivePolicy,
+  savePolicyStoreToDisk,
+  validateCustomRule,
+  type BotPolicy,
+  type PolicyStore
+} from './core/policy.mjs'
+import {
   appendAudit,
   clearAllLockdowns,
+  getAuditPath,
   getGuardDir,
   getHomeDir,
   loadConfig,
@@ -29,7 +41,10 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const PLUGIN_ROOT = path.resolve(__dirname, '..')
 const STORAGE_AUDIT_KEY = 'worker-audit-events'
+const STORAGE_POLICIES_KEY = 'guard-policies-v1'
 const MAX_STORAGE_AUDIT = 40
+const NOTIFICATION_COOLDOWN_MS = 30_000
+const IMPORTANT_NOTIFY_LAYERS = new Set(['L3-egress', 'L3-egress-file', 'L4-stop', 'L6-lockdown'])
 
 interface WorkspaceRow {
   id: string
@@ -44,8 +59,11 @@ let cachedWorkspaces = new Map<string, WorkspaceRow>()
 let cachedBotTerminalIds = new Set<string>()
 let cachedTerminalPaths = new Map<string, string>()
 let cachedConfig: GuardConfig = loadConfig()
+let cachedPolicies: PolicyStore = createEmptyPolicyStore()
 let cachedDownloadOptIn = false
 let inMemoryAudit: AuditRecord[] = []
+let lastNotifyAt = new Map<string, number>()
+let lastAuditFileSize = 0
 let currentOrca: OrcaWorkerApi | null = null
 
 function isWslPath(p: string): boolean {
@@ -111,6 +129,13 @@ function readSettingsFromHost(orca: OrcaWorkerApi): Promise<HostSettingsRead> {
       if (typeof all.autoLockdownThreshold === 'number' && Number.isFinite(all.autoLockdownThreshold)) {
         config.autoLockdownThreshold = Math.max(1, Math.min(10, Math.round(all.autoLockdownThreshold)))
       }
+      if (
+        all.desktopNotifications === 'important-only' ||
+        all.desktopNotifications === 'all-blocks' ||
+        all.desktopNotifications === 'off'
+      ) {
+        config.desktopNotifications = all.desktopNotifications
+      }
       return { config, enableHostIntegration, enableNativeBinaryDownload }
     })
     .catch(() => ({
@@ -155,12 +180,109 @@ async function refreshWorkspaceCache(orca: OrcaWorkerApi): Promise<void> {
   }
 }
 
+function resolveBotNameFromPath(filePath: string, homeDir: string): string {
+  if (!filePath) return ''
+  const ctx = resolveBotContext({ cwd: filePath, env: process.env, homeDir })
+  return ctx.isBot ? ctx.botName : ''
+}
+
+function getEffectiveHookConfig(botName: string) {
+  return resolveEffectivePolicy({
+    baseConfig: cachedConfig,
+    policyStore: cachedPolicies,
+    botName
+  })
+}
+
+function persistPolicyStore(orca: OrcaWorkerApi, homeDir: string): void {
+  if (orca.grantedCapabilities.includes('storage:own')) {
+    void orca.storage.set(STORAGE_POLICIES_KEY, cachedPolicies as unknown as never).catch(() => {})
+  }
+  if (cachedConfig.hostIntegrationEnabled) {
+    cachedPolicies = savePolicyStoreToDisk(cachedPolicies, homeDir)
+  }
+}
+
+function maybeNotifyBlock(orca: OrcaWorkerApi, record: AuditRecord): void {
+  const mode = cachedConfig.desktopNotifications || 'important-only'
+  if (mode === 'off') return
+  if (!orca.grantedCapabilities.includes('notifications:show')) return
+  const isBlock = record.decision === 'deny' || record.decision === 'block'
+  if (!isBlock) return
+  if (mode === 'important-only' && !record.sessionLockedDown && !IMPORTANT_NOTIFY_LAYERS.has(record.layer)) {
+    return
+  }
+  const key = `${record.botName}:${record.sessionLockedDown ? 'lockdown' : 'block'}`
+  const now = Date.now()
+  const prev = lastNotifyAt.get(key) || 0
+  if (now - prev < NOTIFICATION_COOLDOWN_MS) return
+  lastNotifyAt.set(key, now)
+
+  const rules = record.ruleIds.length > 0 ? record.ruleIds.slice(0, 4).join(', ') : record.layer
+  const title = record.sessionLockedDown
+    ? `Orca Bot Guard — Session Locked (${record.botName})`
+    : `Orca Bot Guard — Blocked (${record.botName})`
+  const body = `Layer: ${record.layer} | Surface: ${record.surface} | Rules: ${rules}`
+  void orca.host.call('notifications.show', { title, body }).catch(() => {})
+}
+
+function initAuditTailOffset(homeDir: string): void {
+  try {
+    const auditPath = getAuditPath(homeDir)
+    lastAuditFileSize = fs.existsSync(auditPath) ? fs.statSync(auditPath).size : 0
+  } catch {
+    lastAuditFileSize = 0
+  }
+}
+
+function checkNewExternalAuditEvents(orca: OrcaWorkerApi): void {
+  if (!cachedConfig.hostIntegrationEnabled) return
+  const homeDir = getHomeDir()
+  const auditPath = getAuditPath(homeDir)
+  try {
+    if (!fs.existsSync(auditPath)) {
+      lastAuditFileSize = 0
+      return
+    }
+    const stat = fs.statSync(auditPath)
+    if (stat.size <= lastAuditFileSize) {
+      if (stat.size < lastAuditFileSize) lastAuditFileSize = stat.size
+      return
+    }
+    const readLen = Math.min(stat.size - lastAuditFileSize, 64 * 1024)
+    const start = stat.size - readLen
+    const fd = fs.openSync(auditPath, 'r')
+    const buf = Buffer.alloc(readLen)
+    try {
+      fs.readSync(fd, buf, 0, readLen, start)
+    } finally {
+      fs.closeSync(fd)
+    }
+    lastAuditFileSize = stat.size
+    const lines = buf.toString('utf8').split(/\r?\n/).filter(Boolean)
+    let sawNew = false
+    for (const line of lines) {
+      try {
+        const rec = JSON.parse(line) as AuditRecord
+        if (rec.agent !== 'orca-worker') {
+          maybeNotifyBlock(orca, rec)
+          sawNew = true
+        }
+      } catch {}
+    }
+    if (sawNew) {
+      broadcastState(orca, buildEffectiveSummary(homeDir))
+    }
+  } catch {}
+}
+
 function buildEffectiveSummary(homeDir: string): HostSummary {
   const base = getHostSummary(homeDir)
-  // Merge worker config when host integration is off so panel reflects Orca Settings accurately
+  // Merge worker config & policies when host integration is off so panel reflects Orca Settings/storage
   const config: GuardConfig = base.hostIntegrationInstalled
-    ? base.config
+    ? { ...base.config, desktopNotifications: cachedConfig.desktopNotifications }
     : { ...base.config, ...cachedConfig }
+  const policies: PolicyStore = base.hostIntegrationInstalled ? base.policies : cachedPolicies
   const recentAudit =
     base.recentAudit.length > 0 ? base.recentAudit : inMemoryAudit
   const stats =
@@ -173,7 +295,7 @@ function buildEffectiveSummary(homeDir: string): HostSummary {
           allowed: inMemoryAudit.filter((r) => r.decision === 'allow' && !r.wouldDecision).length,
           lockedSessions: 0
         }
-  return { ...base, config, recentAudit, stats }
+  return { ...base, config, policies, recentAudit, stats }
 }
 
 function updateStatusBar(orca: OrcaWorkerApi, summary: HostSummary): void {
@@ -223,12 +345,17 @@ function recordWorkerDecision(
     decision: string
     ruleIds: string[]
     summary: string
+    effectiveMode?: 'enforce' | 'audit-only'
   }
 ): void {
   const homeDir = getHomeDir()
   const isBlock = entry.decision === 'deny' || entry.decision === 'block'
+  const effMode = entry.effectiveMode || cachedConfig.mode
   const rawSummary = String(entry.summary || '').slice(0, 240)
-  const scrubbedSummary = scanSecretsAndPII(rawSummary, { checkInjection: false }).redactedText
+  const scrubbedSummary = scanSecretsAndPII(rawSummary, {
+    checkInjection: false,
+    allowedEmailDomains: cachedConfig.allowedEmailDomains
+  }).redactedText
   const record: AuditRecord = {
     timestamp: Date.now(),
     botName: entry.botName,
@@ -236,8 +363,8 @@ function recordWorkerDecision(
     layer: entry.layer,
     surface: entry.surface,
     event: entry.event,
-    decision: isBlock && cachedConfig.mode === 'audit-only' ? 'allow' : entry.decision,
-    ...(isBlock && cachedConfig.mode === 'audit-only' ? { wouldDecision: entry.decision } : {}),
+    decision: isBlock && effMode === 'audit-only' ? 'allow' : entry.decision,
+    ...(isBlock && effMode === 'audit-only' ? { wouldDecision: entry.decision } : {}),
     ruleIds: [...new Set(entry.ruleIds.map(String))],
     summary: scrubbedSummary,
     sessionLockedDown: false
@@ -246,12 +373,14 @@ function recordWorkerDecision(
   // Only write to ~/.orca/bot-guard/audit.jsonl when user opted into host integration
   if (cachedConfig.hostIntegrationEnabled) {
     appendAudit(record, homeDir)
+    initAuditTailOffset(homeDir)
   } else {
     inMemoryAudit = [record, ...inMemoryAudit].slice(0, MAX_STORAGE_AUDIT)
     if (orca.grantedCapabilities.includes('storage:own')) {
       void orca.storage.set(STORAGE_AUDIT_KEY, inMemoryAudit as unknown as never).catch(() => {})
     }
   }
+  maybeNotifyBlock(orca, record)
   orca.log(`[${record.layer}] ${record.decision} ${record.surface} (${record.ruleIds.join(',') || 'ok'})`)
 }
 
@@ -280,10 +409,12 @@ function startBotWatcher(orca: OrcaWorkerApi): void {
   } catch {
     watcher = null
   }
+  initAuditTailOffset(homeDir)
   reconcileTimer = setInterval(() => {
     if (currentOrca) {
       if (cachedConfig.hostIntegrationEnabled) {
         reconcileNewBots(currentOrca)
+        checkNewExternalAuditEvents(currentOrca)
       }
       void refreshWorkspaceCache(currentOrca)
     }
@@ -293,12 +424,24 @@ function startBotWatcher(orca: OrcaWorkerApi): void {
 
 function runSync(orca: OrcaWorkerApi, settingsOverride?: Partial<GuardConfig>): HostSummary {
   const homeDir = getHomeDir()
+  if ((settingsOverride?.hostIntegrationEnabled ?? cachedConfig.hostIntegrationEnabled) === true) {
+    const hasMemory =
+      cachedPolicies.globalRules.length > 0 || Object.keys(cachedPolicies.botPolicies).length > 0
+    const disk = loadPolicyStore(homeDir)
+    const hasDisk = disk.globalRules.length > 0 || Object.keys(disk.botPolicies).length > 0
+    if (hasMemory && !hasDisk) {
+      cachedPolicies = savePolicyStoreToDisk(cachedPolicies, homeDir)
+    } else if (hasDisk) {
+      cachedPolicies = disk
+    }
+  }
   const summary = syncHostEnvironment({
     pluginRoot: PLUGIN_ROOT,
     homeDir,
     settings: { ...cachedConfig, ...(settingsOverride || {}), hostIntegrationEnabled: true }
   })
   cachedConfig = summary.config
+  cachedPolicies = summary.policies
   for (const bot of summary.bots) {
     if (!knownBotDirs.has(bot.dir) && knownBotDirs.size > 0) {
       orca.log(`Auto-provisioned new Orca bot: ${bot.name}`)
@@ -372,6 +515,7 @@ function reconcileNewBots(orca: OrcaWorkerApi): void {
 
 export default function activate(orca: OrcaWorkerApi): void {
   currentOrca = orca
+  lastNotifyAt.clear()
   const homeDir = getHomeDir()
 
   // Read-only config load on startup (ZERO filesystem writes when not opted in!)
@@ -382,18 +526,31 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (cachedConfig.scope === 'bots-only' && !isTerminalInBotScope(event.terminalId, homeDir)) {
       return next(event)
     }
-    const res = evaluateCommand(event.text, { homeDir, config: cachedConfig })
+    const termPath = event.terminalId ? cachedTerminalPaths.get(event.terminalId) || '' : ''
+    const botName = resolveBotNameFromPath(termPath, homeDir)
+    const eff = getEffectiveHookConfig(botName)
+    const res = evaluateCommand(event.text, {
+      homeDir,
+      config: {
+        ...cachedConfig,
+        mode: eff.mode,
+        piiStrictness: eff.piiStrictness,
+        allowedEmailDomains: eff.allowedEmailDomains,
+        customRules: eff.customRules
+      }
+    })
     if (res.action === 'deny') {
       recordWorkerDecision(orca, {
-        botName: 'terminal',
+        botName: botName || 'terminal',
         layer: res.layer,
         surface: res.surface,
         event: 'terminal.send',
         decision: 'deny',
         ruleIds: res.ruleIds,
-        summary: cachedConfig.mode === 'audit-only' ? `[audit-only] ${res.reason}` : res.reason
+        summary: eff.mode === 'audit-only' ? `[audit-only] ${res.reason}` : res.reason,
+        effectiveMode: eff.mode
       })
-      if (cachedConfig.mode === 'enforce') {
+      if (eff.mode === 'enforce') {
         return { deny: `[Orca Bot Guard] ${res.reason}` }
       }
     }
@@ -404,9 +561,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (cachedConfig.scope === 'bots-only' && !isTerminalInBotScope(event.terminalId, homeDir)) {
       return next(event)
     }
+    const termPath = event.terminalId ? cachedTerminalPaths.get(event.terminalId) || '' : ''
+    const botName = resolveBotNameFromPath(termPath, homeDir)
+    const eff = getEffectiveHookConfig(botName)
     const scan = scanSecretsAndPII(event.prompt, {
-      piiStrictness: cachedConfig.piiStrictness,
-      allowedEmailDomains: cachedConfig.allowedEmailDomains,
+      piiStrictness: eff.piiStrictness,
+      allowedEmailDomains: eff.allowedEmailDomains,
+      customRules: eff.customRules,
       checkInjection: true
     })
     if (scan.hasInjection || scan.hasSecret) {
@@ -419,15 +580,16 @@ export default function activate(orca: OrcaWorkerApi): void {
       ].join(', ')
       const reason = `Blocked prompt containing high-risk pattern (${labels}).`
       recordWorkerDecision(orca, {
-        botName: event.agent || 'agent',
+        botName: botName || event.agent || 'agent',
         layer: 'L1-prompt',
         surface: 'agent.prompt.before',
         event: 'agent.prompt.before',
         decision: 'deny',
         ruleIds: scan.findings.map((f) => f.ruleId),
-        summary: reason
+        summary: reason,
+        effectiveMode: eff.mode
       })
-      if (cachedConfig.mode === 'enforce') {
+      if (eff.mode === 'enforce') {
         return { deny: `[Orca Bot Guard] ${reason}` }
       }
     }
@@ -439,77 +601,150 @@ export default function activate(orca: OrcaWorkerApi): void {
     const cwd = ws?.path || ''
     const toolLow = String(event.tool || '').toLowerCase()
     const inputObj = event.input && typeof event.input === 'object' ? (event.input as Record<string, unknown>) : {}
+    const filePath = String(inputObj.path ?? inputObj.Path ?? inputObj.file_path ?? inputObj.TargetFile ?? inputObj.AbsolutePath ?? '')
 
     if (cachedConfig.scope === 'bots-only') {
       const ctx = resolveBotContext({ cwd, env: process.env, homeDir })
       if (!ctx.isBot) {
-        const maybePath = String(inputObj.path ?? inputObj.Path ?? inputObj.file_path ?? '')
-        if (!(maybePath && isBotMemoryPath(maybePath, homeDir))) {
+        if (!(filePath && isBotMemoryPath(filePath, homeDir))) {
           return next(event)
         }
       }
     }
 
+    const botName = resolveBotNameFromPath(cwd || filePath, homeDir)
+    const eff = getEffectiveHookConfig(botName)
+    const effectiveBotConfig = {
+      ...cachedConfig,
+      mode: eff.mode,
+      piiStrictness: eff.piiStrictness,
+      allowedEmailDomains: eff.allowedEmailDomains,
+      customRules: eff.customRules
+    }
+
     if (['bash', 'shell', 'run_command', 'execute_command', 'exec_command', 'shell_command'].includes(toolLow)) {
       const cmd = String(inputObj.command ?? inputObj.CommandLine ?? inputObj.cmd ?? '')
-      const res = evaluateCommand(cmd, { cwd: cwd || undefined, homeDir, config: cachedConfig })
+      const res = evaluateCommand(cmd, { cwd: cwd || undefined, homeDir, config: effectiveBotConfig })
       if (res.action === 'deny') {
         recordWorkerDecision(orca, {
-          botName: event.agent || 'agent',
+          botName: botName || event.agent || 'agent',
           layer: res.layer,
           surface: res.surface,
           event: 'agent.tool.before',
           decision: 'deny',
           ruleIds: res.ruleIds,
-          summary: res.reason
+          summary: res.reason,
+          effectiveMode: eff.mode
         })
-        if (cachedConfig.mode === 'enforce') {
+        if (eff.mode === 'enforce') {
           return { deny: `[Orca Bot Guard] ${res.reason}` }
         }
       }
       return next(event)
     }
 
-    const filePath = String(inputObj.path ?? inputObj.Path ?? inputObj.file_path ?? inputObj.TargetFile ?? inputObj.AbsolutePath ?? '')
     if (filePath) {
       const check = checkSensitivePath(filePath, cwd || undefined, homeDir)
       if (check.sensitive) {
         const reason = `Blocked ${event.tool} on sensitive path: ${check.reason}`
         recordWorkerDecision(orca, {
-          botName: event.agent || 'agent',
+          botName: botName || event.agent || 'agent',
           layer: 'L2-secret-access',
           surface: `tool-${toolLow}`,
           event: 'agent.tool.before',
           decision: 'deny',
           ruleIds: [check.ruleId || 'PATH-CREDENTIAL-FILE'],
-          summary: reason
+          summary: reason,
+          effectiveMode: eff.mode
         })
-        if (cachedConfig.mode === 'enforce') {
+        if (eff.mode === 'enforce') {
           return { deny: `[Orca Bot Guard] ${reason}` }
         }
       }
       if (isBotMemoryPath(filePath, homeDir) && !['read', 'read_file', 'view_file'].includes(toolLow)) {
         const content = collectStrings(inputObj)
         const scan = scanSecretsAndPII(content, {
-          piiStrictness: cachedConfig.piiStrictness,
-          allowedEmailDomains: cachedConfig.allowedEmailDomains,
+          piiStrictness: eff.piiStrictness,
+          allowedEmailDomains: eff.allowedEmailDomains,
+          customRules: eff.customRules,
           checkInjection: false
         })
         if (scan.hasSecret || scan.hasPII || scan.hasExfil) {
           const labels = [...new Set(scan.findings.map((f) => f.label))].join(', ')
           const reason = `Blocked saving secrets/PII (${labels}) to bot memory (${path.basename(filePath)}).`
           recordWorkerDecision(orca, {
-            botName: event.agent || 'agent',
+            botName: botName || event.agent || 'agent',
             layer: 'L5-memory',
             surface: 'bot-memory',
             event: 'agent.tool.before',
             decision: 'deny',
             ruleIds: scan.findings.map((f) => f.ruleId),
-            summary: reason
+            summary: reason,
+            effectiveMode: eff.mode
           })
-          if (cachedConfig.mode === 'enforce') {
+          if (eff.mode === 'enforce') {
             return { deny: `[Orca Bot Guard] ${reason}` }
           }
+        }
+      }
+      return next(event)
+    }
+
+    // Web search / fetch outbound URL & query egress guard
+    if (['webfetch', 'web_fetch', 'read_url_content', 'websearch', 'web_search', 'search_web'].includes(toolLow)) {
+      const target = String(inputObj.url ?? inputObj.Url ?? inputObj.URL ?? inputObj.query ?? inputObj.Query ?? '')
+      if (target) {
+        const scan = scanSecretsAndPII(target, {
+          piiStrictness: eff.piiStrictness,
+          allowedEmailDomains: eff.allowedEmailDomains,
+          customRules: eff.customRules,
+          checkInjection: false
+        })
+        if (scan.hasSecret || scan.hasPII || scan.hasExfil) {
+          const labels = [...new Set(scan.findings.map((f) => f.label))].join(', ')
+          const reason = `Blocked outbound ${event.tool} containing secrets/PII (${labels}).`
+          recordWorkerDecision(orca, {
+            botName: botName || event.agent || 'agent',
+            layer: 'L3-egress',
+            surface: `tool-${toolLow}`,
+            event: 'agent.tool.before',
+            decision: 'deny',
+            ruleIds: scan.findings.map((f) => f.ruleId),
+            summary: reason,
+            effectiveMode: eff.mode
+          })
+          if (eff.mode === 'enforce') {
+            return { deny: `[Orca Bot Guard] ${reason}` }
+          }
+        }
+      }
+      return next(event)
+    }
+
+    // MCP outbound tool payload guard
+    if (toolLow.startsWith('mcp__') || toolLow.startsWith('mcp:') || toolLow.startsWith('mcp.')) {
+      const serialized = collectStrings(inputObj)
+      const scan = scanSecretsAndPII(serialized, {
+        piiStrictness: eff.piiStrictness,
+        allowedEmailDomains: eff.allowedEmailDomains,
+        customRules: eff.customRules,
+        checkInjection: false
+      })
+      if (scan.hasSecret || scan.hasPII || scan.hasExfil) {
+        const labels = [...new Set(scan.findings.map((f) => f.label))].join(', ')
+        const reason = `Blocked MCP tool call (${event.tool}) containing secrets/PII (${labels}).`
+        recordWorkerDecision(orca, {
+          botName: botName || event.agent || 'agent',
+          layer: 'L3-egress',
+          surface: 'mcp',
+          event: 'agent.tool.before',
+          decision: 'deny',
+          ruleIds: scan.findings.map((f) => f.ruleId),
+          summary: reason,
+          effectiveMode: eff.mode
+        })
+        if (eff.mode === 'enforce') {
+          return { deny: `[Orca Bot Guard] ${reason}` }
         }
       }
     }
@@ -553,24 +788,28 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!isBotMemoryPath(event.path, homeDir)) {
       return next(event)
     }
+    const botName = resolveBotNameFromPath(event.path, homeDir)
+    const eff = getEffectiveHookConfig(botName)
     const scan = scanSecretsAndPII(event.text, {
-      piiStrictness: cachedConfig.piiStrictness,
-      allowedEmailDomains: cachedConfig.allowedEmailDomains,
+      piiStrictness: eff.piiStrictness,
+      allowedEmailDomains: eff.allowedEmailDomains,
+      customRules: eff.customRules,
       checkInjection: false
     })
     if (scan.hasSecret || scan.hasPII || scan.hasExfil) {
       const labels = [...new Set(scan.findings.map((f) => f.label))].join(', ')
       const reason = `Refused saving ${path.basename(event.path)}: detected sensitive data/PII (${labels}).`
       recordWorkerDecision(orca, {
-        botName: 'editor',
+        botName: botName || 'editor',
         layer: 'L5-memory',
         surface: 'editor.save.before',
         event: 'editor.save.before',
         decision: 'deny',
         ruleIds: scan.findings.map((f) => f.ruleId),
-        summary: reason
+        summary: reason,
+        effectiveMode: eff.mode
       })
-      if (cachedConfig.mode === 'enforce') {
+      if (eff.mode === 'enforce') {
         return { deny: `[Orca Bot Guard] ${reason}` }
       }
     }
@@ -659,10 +898,100 @@ export default function activate(orca: OrcaWorkerApi): void {
     broadcastState(orca, state)
     return { cleared, state }
   })
+  orca.panels.handle('guard.saveBotPolicy', (input) => {
+    const botName = String(input?.botName || '').trim()
+    if (!botName || botName === '__global__') {
+      return { ok: false, error: 'Please specify a valid bot name.', state: buildEffectiveSummary(homeDir) }
+    }
+    const existing: Partial<BotPolicy> = cachedPolicies.botPolicies[botName] || {}
+    const merged = normalizeBotPolicy(botName, {
+      ...existing,
+      ...input,
+      botName,
+      customRules: existing.customRules || []
+    })
+    cachedPolicies = {
+      ...cachedPolicies,
+      botPolicies: { ...cachedPolicies.botPolicies, [botName]: merged }
+    }
+    persistPolicyStore(orca, homeDir)
+    const state = buildEffectiveSummary(homeDir)
+    broadcastState(orca, state)
+    return { ok: true, state }
+  })
+  orca.panels.handle('guard.resetBotPolicy', (input) => {
+    const botName = String(input?.botName || '').trim()
+    if (botName && cachedPolicies.botPolicies[botName]) {
+      const next = { ...cachedPolicies.botPolicies }
+      delete next[botName]
+      cachedPolicies = { ...cachedPolicies, botPolicies: next }
+      persistPolicyStore(orca, homeDir)
+    }
+    const state = buildEffectiveSummary(homeDir)
+    broadcastState(orca, state)
+    return { ok: true, state }
+  })
+  orca.panels.handle('guard.addCustomRule', (input) => {
+    const v = validateCustomRule(input)
+    if (!v.ok) {
+      return { ok: false, error: v.error, state: buildEffectiveSummary(homeDir) }
+    }
+    const botName = String(input?.botName || '').trim()
+    if (!botName || botName === '__global__') {
+      const deduped = cachedPolicies.globalRules.filter((r) => r.id !== v.rule.id)
+      cachedPolicies = { ...cachedPolicies, globalRules: [...deduped, v.rule] }
+    } else {
+      const existing = cachedPolicies.botPolicies[botName] || normalizeBotPolicy(botName)
+      const deduped = existing.customRules.filter((r) => r.id !== v.rule.id)
+      cachedPolicies = {
+        ...cachedPolicies,
+        botPolicies: {
+          ...cachedPolicies.botPolicies,
+          [botName]: { ...existing, customRules: [...deduped, v.rule] }
+        }
+      }
+    }
+    persistPolicyStore(orca, homeDir)
+    const state = buildEffectiveSummary(homeDir)
+    broadcastState(orca, state)
+    return { ok: true, rule: v.rule, state }
+  })
+  orca.panels.handle('guard.removeCustomRule', (input) => {
+    const ruleId = String(input?.ruleId || '').trim()
+    const botName = String(input?.botName || '').trim()
+    if (!ruleId) {
+      return { ok: false, error: 'Missing ruleId.', state: buildEffectiveSummary(homeDir) }
+    }
+    if (!botName || botName === '__global__') {
+      cachedPolicies = {
+        ...cachedPolicies,
+        globalRules: cachedPolicies.globalRules.filter((r) => r.id !== ruleId)
+      }
+    } else if (cachedPolicies.botPolicies[botName]) {
+      const existing = cachedPolicies.botPolicies[botName]
+      cachedPolicies = {
+        ...cachedPolicies,
+        botPolicies: {
+          ...cachedPolicies.botPolicies,
+          [botName]: {
+            ...existing,
+            customRules: existing.customRules.filter((r) => r.id !== ruleId)
+          }
+        }
+      }
+    }
+    persistPolicyStore(orca, homeDir)
+    const state = buildEffectiveSummary(homeDir)
+    broadcastState(orca, state)
+    return { ok: true, state }
+  })
   orca.panels.handle('guard.testScan', (input) => {
+    const botName = String(input?.botName || '').trim()
+    const eff = getEffectiveHookConfig(botName === '__global__' ? '' : botName)
     return scanSecretsAndPII(String(input?.text || ''), {
-      piiStrictness: cachedConfig.piiStrictness,
-      allowedEmailDomains: cachedConfig.allowedEmailDomains,
+      piiStrictness: eff.piiStrictness,
+      allowedEmailDomains: eff.allowedEmailDomains,
+      customRules: eff.customRules,
       checkInjection: true
     })
   })
@@ -705,6 +1034,19 @@ export default function activate(orca: OrcaWorkerApi): void {
         const saved = await orca.storage.get(STORAGE_AUDIT_KEY)
         if (Array.isArray(saved)) inMemoryAudit = saved as unknown as AuditRecord[]
       } catch {}
+      try {
+        const savedPol = await orca.storage.get(STORAGE_POLICIES_KEY)
+        if (savedPol && typeof savedPol === 'object') {
+          cachedPolicies = mergePolicyStores(
+            enableHostIntegration ? loadPolicyStore(homeDir) : null,
+            savedPol as unknown as PolicyStore
+          )
+        } else if (enableHostIntegration) {
+          cachedPolicies = loadPolicyStore(homeDir)
+        }
+      } catch {}
+    } else if (enableHostIntegration) {
+      cachedPolicies = loadPolicyStore(homeDir)
     }
 
     await refreshWorkspaceCache(orca)
@@ -728,5 +1070,6 @@ export default function activate(orca: OrcaWorkerApi): void {
 
 export function deactivate(): void {
   stopBotWatcher()
+  lastNotifyAt.clear()
   currentOrca = null
 }

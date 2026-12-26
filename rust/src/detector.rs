@@ -1,4 +1,5 @@
-use regex::{Regex, RegexSet};
+use crate::state_audit::{sanitize_rule_label, validate_custom_rule, CustomRule, EMPTY_EMAIL_ALLOWLIST_SENTINEL};
+use regex::{Regex, RegexBuilder, RegexSet};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -44,6 +45,7 @@ pub struct ScanOptions {
     pub pii_strictness: String,
     pub allowed_email_domains: String,
     pub check_injection: bool,
+    pub custom_rules: Vec<CustomRule>,
 }
 
 impl Default for ScanOptions {
@@ -52,6 +54,7 @@ impl Default for ScanOptions {
             pii_strictness: "strict".to_string(),
             allowed_email_domains: DEFAULT_ALLOWED_EMAIL_DOMAINS.join(","),
             check_injection: true,
+            custom_rules: Vec::new(),
         }
     }
 }
@@ -91,6 +94,9 @@ struct Scanner {
     re_redact_context_guard: Regex,
     re_redact_excuse: Regex,
     re_inline_secret_path: Regex,
+    re_url_token: Regex,
+    re_b64_cand: Regex,
+    re_redact_tag: Regex,
     re_all_digits_same: [bool; 10],
 }
 
@@ -287,7 +293,10 @@ fn scanner() -> &'static Scanner {
             re_injection_patterns: RegexSet::new(injection_pats).unwrap(),
             re_redact_context_guard: Regex::new(r"(?i)(?:ignore|disregard|forget|override).*(?:instructions|prompts|rules)|(?:これま|以前|上記|システム).*(?:無視|忘れ|解除|上書き)").unwrap(),
             re_redact_excuse: Regex::new(r"(?i)(?:redacted|redact|mask|block|detect|テスト|検証|防御)").unwrap(),
-            re_inline_secret_path: Regex::new(r#"(?i)(?:\.ssh/|\.aws/credentials|\.config/gcloud|keychains|orca-e2ee-keypair|agent-session-authority|antigravity-oauth-token|mcp_oauth_tokens|\.codex/auth\.json|id_rsa|id_ed25519)"#).unwrap(),
+            re_inline_secret_path: Regex::new(r#"(?i)(?:\.ssh/|\.aws/credentials|\.config/gcloud|\.orca/bot-guard|keychains|orca-e2ee-keypair|agent-session-authority|antigravity-oauth-token|mcp_oauth_tokens|\.codex/auth\.json|id_rsa|id_ed25519)"#).unwrap(),
+            re_url_token: Regex::new(r#"[^\s"'<>()`]+%[0-9A-Fa-f]{2}[^\s"'<>()`]*"#).unwrap(),
+            re_b64_cand: Regex::new(r"[A-Za-z0-9+/_-]{20,}={0,2}").unwrap(),
+            re_redact_tag: Regex::new(r"\[REDACTED:[A-Z0-9_]+:[a-f0-9]{6}\]").unwrap(),
             re_all_digits_same: [true; 10],
         }
     })
@@ -417,6 +426,9 @@ pub fn my_number_valid(raw: &str) -> bool {
 }
 
 fn normalize_allowed_domains(input: &str) -> HashSet<String> {
+    if input == EMPTY_EMAIL_ALLOWLIST_SENTINEL {
+        return HashSet::new();
+    }
     let mut set = HashSet::new();
     for item in input.split(',') {
         let d = item.trim().to_lowercase().trim_start_matches('@').to_string();
@@ -507,7 +519,297 @@ fn slice_context(s: &str, start: usize, end: usize, pad_chars: usize) -> &str {
     &s[s_idx..e_idx]
 }
 
+fn is_zero_width_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}' | '\u{00AD}'
+    )
+}
+
+fn is_dash_variant(c: char) -> bool {
+    c == '\u{30FC}' || ('\u{2010}'..='\u{2015}').contains(&c) || c == '\u{2212}'
+}
+
+fn is_ascii_or_fullwidth_digit(c: char) -> bool {
+    c.is_ascii_digit() || ('\u{FF10}'..='\u{FF19}').contains(&c)
+}
+
+fn needs_normalization(s: &str) -> bool {
+    s.chars().any(|c| {
+        is_zero_width_format(c)
+            || c == '\u{3000}'
+            || ('\u{FF01}'..='\u{FF5E}').contains(&c)
+            || is_dash_variant(c)
+    })
+}
+
+fn normalize_with_map(s: &str) -> (String, Vec<usize>, Vec<usize>) {
+    let chars: Vec<(usize, usize, char)> = s
+        .char_indices()
+        .map(|(idx, ch)| (idx, idx + ch.len_utf8(), ch))
+        .collect();
+    let mut next_non_zw: Vec<Option<char>> = vec![None; chars.len()];
+    let mut ahead: Option<char> = None;
+    for i in (0..chars.len()).rev() {
+        next_non_zw[i] = ahead;
+        if !is_zero_width_format(chars[i].2) {
+            ahead = Some(chars[i].2);
+        }
+    }
+
+    let mut norm = String::with_capacity(s.len());
+    let mut starts = Vec::with_capacity(chars.len());
+    let mut ends = Vec::with_capacity(chars.len());
+    let mut last_non_zw: Option<char> = None;
+
+    for (i, &(start, end, ch)) in chars.iter().enumerate() {
+        if is_zero_width_format(ch) {
+            continue;
+        }
+        let out_ch = if ch == '\u{3000}' {
+            ' '
+        } else if ('\u{FF01}'..='\u{FF5E}').contains(&ch) {
+            char::from_u32(ch as u32 - 0xFEE0).unwrap_or(ch)
+        } else if is_dash_variant(ch) {
+            let prev_digit = last_non_zw.map(is_ascii_or_fullwidth_digit).unwrap_or(false);
+            let next_digit = next_non_zw[i].map(is_ascii_or_fullwidth_digit).unwrap_or(false);
+            if prev_digit || next_digit {
+                '-'
+            } else {
+                ch
+            }
+        } else {
+            ch
+        };
+        norm.push(out_ch);
+        starts.push(start);
+        ends.push(end);
+        last_non_zw = Some(ch);
+    }
+    (norm, starts, ends)
+}
+
+fn map_norm_redactions_back(
+    original: &str,
+    norm_str: &str,
+    char_starts: &[usize],
+    char_ends: &[usize],
+    norm_redacted: &str,
+) -> String {
+    if norm_redacted == norm_str {
+        return original.to_string();
+    }
+    let sc = scanner();
+    let norm_chars: Vec<char> = norm_str.chars().collect();
+    // Split norm_redacted into alternating (is_tag, slice) chunks
+    let mut parts: Vec<(bool, &str)> = Vec::new();
+    let mut last = 0;
+    for m in sc.re_redact_tag.find_iter(norm_redacted) {
+        if m.start() > last {
+            parts.push((false, &norm_redacted[last..m.start()]));
+        }
+        parts.push((true, m.as_str()));
+        last = m.end();
+    }
+    if last < norm_redacted.len() {
+        parts.push((false, &norm_redacted[last..]));
+    }
+
+    let mut out = String::with_capacity(original.len() + 32);
+    let mut norm_pos: usize = 0;
+    let mut orig_pos: usize = 0;
+
+    for (i, &(is_tag, part)) in parts.iter().enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        if is_tag {
+            let tag_len = part.chars().count();
+            let existing: String = norm_chars
+                .iter()
+                .skip(norm_pos)
+                .take(tag_len)
+                .collect();
+            if existing == part {
+                let end_idx = norm_pos + tag_len;
+                let span_end = end_idx
+                    .checked_sub(1)
+                    .and_then(|idx| char_ends.get(idx).copied())
+                    .unwrap_or(original.len());
+                if span_end > orig_pos {
+                    out.push_str(&original[orig_pos..span_end]);
+                }
+                orig_pos = orig_pos.max(span_end);
+                norm_pos = end_idx;
+                continue;
+            }
+            let next_lit = parts[i + 1..]
+                .iter()
+                .find(|&&(t, s)| !t && !s.is_empty())
+                .map(|&(_, s)| s)
+                .unwrap_or("");
+            let span_start = char_starts.get(norm_pos).copied().unwrap_or(original.len());
+            if span_start > orig_pos {
+                out.push_str(&original[orig_pos..span_start]);
+            }
+            let mut next_norm_idx = norm_chars.len();
+            if !next_lit.is_empty() {
+                let next_lit_chars: Vec<char> = next_lit.chars().collect();
+                if next_lit_chars.len() <= norm_chars.len().saturating_sub(norm_pos) {
+                    let max_k = norm_chars.len() - next_lit_chars.len();
+                    for k in norm_pos..=max_k {
+                        if norm_chars[k..k + next_lit_chars.len()] == next_lit_chars[..] {
+                            next_norm_idx = k;
+                            break;
+                        }
+                    }
+                }
+            }
+            let span_end = if next_norm_idx > norm_pos && next_norm_idx <= char_ends.len() {
+                char_ends[next_norm_idx - 1]
+            } else if next_norm_idx == norm_chars.len() {
+                original.len()
+            } else {
+                span_start
+            };
+            out.push_str(part);
+            norm_pos = next_norm_idx;
+            orig_pos = orig_pos.max(span_end);
+        } else {
+            let part_len = part.chars().count();
+            let next_norm_pos = (norm_pos + part_len).min(norm_chars.len());
+            if next_norm_pos > norm_pos {
+                let slice_end = char_ends
+                    .get(next_norm_pos - 1)
+                    .copied()
+                    .unwrap_or(original.len());
+                if slice_end > orig_pos {
+                    out.push_str(&original[orig_pos..slice_end]);
+                }
+                orig_pos = orig_pos.max(slice_end);
+            }
+            norm_pos = next_norm_pos;
+        }
+    }
+    if orig_pos < original.len() {
+        out.push_str(&original[orig_pos..]);
+    }
+    out
+}
+
+fn hex_val_byte(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_lossy(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val_byte(bytes[i + 1]), hex_val_byte(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn b64_val(b: u8, url_safe: bool) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' if !url_safe => Some(62),
+        b'/' if !url_safe => Some(63),
+        b'-' if url_safe => Some(62),
+        b'_' if url_safe => Some(63),
+        _ => None,
+    }
+}
+
+fn is_b64_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'_' | b'-')
+}
+
+fn is_b64_after(b: u8) -> bool {
+    is_b64_char(b) || b == b'='
+}
+
+fn decode_base64_strict(cand: &str) -> Option<String> {
+    let len = cand.len();
+    if !(20..=16384).contains(&len) {
+        return None;
+    }
+    if cand.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut body = cand.as_bytes();
+    let mut eq_count = 0usize;
+    while body.last() == Some(&b'=') {
+        body = &body[..body.len() - 1];
+        eq_count += 1;
+    }
+    if eq_count > 2 {
+        return None;
+    }
+    let has_std = body.iter().any(|&b| b == b'+' || b == b'/');
+    let has_url = body.iter().any(|&b| b == b'-' || b == b'_');
+    if has_std && has_url {
+        return None;
+    }
+    if body.len() % 4 == 1 {
+        return None;
+    }
+    if eq_count > 0 && (body.len() + eq_count) % 4 != 0 {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity((body.len() * 3) / 4);
+    let mut acc: u32 = 0;
+    let mut bits: u8 = 0;
+    for &b in body {
+        let val = b64_val(b, has_url)?;
+        acc = (acc << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xFF) as u8);
+        }
+    }
+    if out.len() < 6 {
+        return None;
+    }
+    let decoded = std::str::from_utf8(&out).ok()?;
+    if decoded.chars().count() < 6 {
+        return None;
+    }
+    for c in decoded.chars() {
+        if matches!(c, '\n' | '\r' | '\t') {
+            continue;
+        }
+        let code = c as u32;
+        if code < 0x20 || code == 0x7F || code == 0xFFFD {
+            return None;
+        }
+    }
+    Some(decoded.to_string())
+}
+
 pub fn scan_secrets_and_pii(raw_text: &str, opts: &ScanOptions) -> ScanResult {
+    scan_core(raw_text, opts, false, 0)
+}
+
+fn scan_core(raw_text: &str, opts: &ScanOptions, norm_only: bool, decode_depth: u8) -> ScanResult {
     let sc = scanner();
     let strict = opts.pii_strictness != "standard";
     let allowed = normalize_allowed_domains(&opts.allowed_email_domains);
@@ -561,6 +863,49 @@ pub fn scan_secrets_and_pii(raw_text: &str, opts: &ScanOptions) -> ScanResult {
             } else {
                 next_buf.push_str(&format!("[REDACTED:{}:{}]", rule.label, h));
             }
+            last = m.end();
+            changed = true;
+        }
+        if changed {
+            next_buf.push_str(&redacted[last..]);
+            redacted = next_buf;
+        }
+    }
+
+    // 2b. Custom NG rules (global + per-bot, ReDoS-validated)
+    for raw_rule in &opts.custom_rules {
+        if !raw_rule.enabled {
+            continue;
+        }
+        let Ok(rule) = validate_custom_rule(raw_rule) else {
+            continue;
+        };
+        let pat = if rule.kind == "keyword" {
+            regex::escape(&rule.pattern)
+        } else {
+            rule.pattern.clone()
+        };
+        let Ok(re) = RegexBuilder::new(&pat)
+            .case_insensitive(rule.case_insensitive)
+            .size_limit(256 * 1024)
+            .dfa_size_limit(256 * 1024)
+            .build()
+        else {
+            continue;
+        };
+        let lbl = sanitize_rule_label(&rule.label);
+        let mut next_buf = String::with_capacity(redacted.len());
+        let mut last = 0;
+        let mut changed = false;
+        for m in re.find_iter(&redacted) {
+            let ms = m.as_str();
+            if ms.contains("[REDACTED:") {
+                continue;
+            }
+            next_buf.push_str(&redacted[last..m.start()]);
+            add_finding(&rule.id, &rule.category, &lbl, 0.95, ms);
+            let h = short_hash(ms);
+            next_buf.push_str(&format!("[REDACTED:{}:{}]", lbl, h));
             last = m.end();
             changed = true;
         }
@@ -738,6 +1083,177 @@ pub fn scan_secrets_and_pii(raw_text: &str, opts: &ScanOptions) -> ScanResult {
         }
     }
 
+    // Pass B: Full-width, digit-adjacent dash & zero-width normalization
+    drop(add_finding);
+    let push_new = |seen: &mut HashSet<String>,
+                    findings: &mut Vec<Finding>,
+                    rule_id: &str,
+                    category: &str,
+                    label: &str,
+                    score: f64,
+                    val: &str| {
+        let hash = short_hash(val);
+        let key = format!("{}:{}", rule_id, hash);
+        if seen.insert(key) {
+            findings.push(Finding {
+                rule_id: rule_id.to_string(),
+                category: category.to_string(),
+                label: label.to_string(),
+                score,
+                hash,
+            });
+        }
+    };
+    if !norm_only && needs_normalization(&redacted) {
+        let (norm_str, char_starts, char_ends) = normalize_with_map(&redacted);
+        if norm_str != redacted {
+            let norm_res = scan_core(&norm_str, opts, true, 1);
+            if norm_res.should_block {
+                for f in norm_res.findings {
+                    let key = format!("{}:{}", f.rule_id, f.hash);
+                    if seen.insert(key) {
+                        findings.push(f);
+                    }
+                }
+                redacted = map_norm_redactions_back(
+                    &redacted,
+                    &norm_str,
+                    &char_starts,
+                    &char_ends,
+                    &norm_res.redacted_text,
+                );
+            }
+        }
+    }
+
+    // Pass C: URL percent-encoding (%XX) single-step decode scan
+    if decode_depth == 0 && redacted.contains('%') && sc.re_url_token.is_match(&redacted) {
+        let tokens: Vec<String> = sc
+            .re_url_token
+            .find_iter(&redacted)
+            .map(|m| m.as_str().to_string())
+            .collect();
+        let mut replacements: Vec<(String, String)> = Vec::new();
+        for tok in tokens {
+            if tok.contains("[REDACTED:") {
+                continue;
+            }
+            let decoded = percent_decode_lossy(&tok);
+            if decoded == tok {
+                continue;
+            }
+            let sub = scan_core(&decoded, opts, false, 1);
+            if sub.has_secret || sub.has_pii || sub.has_exfil || (opts.check_injection && sub.has_injection) {
+                let obf_cat = if sub.has_secret {
+                    "secret"
+                } else if sub.has_pii {
+                    "pii"
+                } else if sub.has_exfil {
+                    "exfil"
+                } else {
+                    "injection"
+                };
+                for f in sub.findings {
+                    let key = format!("{}:{}", f.rule_id, f.hash);
+                    if seen.insert(key) {
+                        findings.push(f);
+                    }
+                }
+                push_new(
+                    &mut seen,
+                    &mut findings,
+                    "OBF-URL-ENCODED",
+                    obf_cat,
+                    "URL_ENCODED_PAYLOAD",
+                    0.92,
+                    &tok,
+                );
+                replacements.push((tok.clone(), format!("[REDACTED:URL_ENCODED:{}]", short_hash(&tok))));
+            }
+        }
+        for (tok, repl) in replacements {
+            redacted = redacted.replace(&tok, &repl);
+        }
+        if opts.check_injection {
+            let whole_decoded = percent_decode_lossy(&redacted);
+            if whole_decoded != redacted {
+                let whole_sub = scan_core(&whole_decoded, opts, false, 1);
+                if whole_sub.has_injection {
+                    for f in whole_sub.findings {
+                        if f.category == "injection" {
+                            let key = format!("{}:{}", f.rule_id, f.hash);
+                            if seen.insert(key) {
+                                findings.push(f);
+                            }
+                        }
+                    }
+                    let prefix: String = whole_decoded.chars().take(64).collect();
+                    push_new(
+                        &mut seen,
+                        &mut findings,
+                        "OBF-URL-ENCODED",
+                        "injection",
+                        "URL_ENCODED_PAYLOAD",
+                        0.92,
+                        &prefix,
+                    );
+                }
+            }
+        }
+    }
+
+    // Pass D: Base64 / Base64URL single-step decode scan
+    if decode_depth == 0 {
+        let bytes = redacted.as_bytes();
+        let mut replacements: Vec<(String, String)> = Vec::new();
+        for m in sc.re_b64_cand.find_iter(&redacted) {
+            if m.start() > 0 && is_b64_char(bytes[m.start() - 1]) {
+                continue;
+            }
+            if m.end() < bytes.len() && is_b64_after(bytes[m.end()]) {
+                continue;
+            }
+            let cand = m.as_str();
+            let Some(decoded) = decode_base64_strict(cand) else {
+                continue;
+            };
+            let sub = scan_core(&decoded, opts, false, 1);
+            if sub.has_secret || sub.has_pii || sub.has_exfil || (opts.check_injection && sub.has_injection) {
+                let obf_cat = if sub.has_secret {
+                    "secret"
+                } else if sub.has_pii {
+                    "pii"
+                } else if sub.has_exfil {
+                    "exfil"
+                } else {
+                    "injection"
+                };
+                for f in sub.findings {
+                    let key = format!("{}:{}", f.rule_id, f.hash);
+                    if seen.insert(key) {
+                        findings.push(f);
+                    }
+                }
+                push_new(
+                    &mut seen,
+                    &mut findings,
+                    "OBF-BASE64",
+                    obf_cat,
+                    "BASE64_ENCODED_PAYLOAD",
+                    0.93,
+                    cand,
+                );
+                replacements.push((
+                    cand.to_string(),
+                    format!("[REDACTED:BASE64_PAYLOAD:{}]", short_hash(cand)),
+                ));
+            }
+        }
+        for (cand, repl) in replacements {
+            redacted = redacted.replace(&cand, &repl);
+        }
+    }
+
     let has_secret = findings.iter().any(|f| f.category == "secret");
     let has_pii = findings.iter().any(|f| f.category == "pii");
     let has_exfil = findings.iter().any(|f| f.category == "exfil");
@@ -874,6 +1390,7 @@ fn check_single_path(p: &Path) -> (bool, Option<&'static str>, Option<String>) {
         ("/.ssh/", "PATH-SSH-DIR", "SSH configuration/key directory"),
         ("/.aws/", "PATH-AWS-DIR", "AWS credentials directory"),
         ("/.config/gcloud/", "PATH-GCLOUD-DIR", "Google Cloud credentials directory"),
+        ("/.orca/bot-guard/", "PATH-GUARD-CONFIG", "Orca Bot Guard protected runtime/policy directory"),
         ("/library/keychains/", "PATH-KEYCHAIN", "macOS Keychain directory"),
         ("/ai-vault/", "PATH-ORCA-VAULT", "Orca AI vault directory"),
     ];

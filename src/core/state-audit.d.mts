@@ -5,6 +5,7 @@ export interface GuardConfig {
   piiStrictness: 'strict' | 'standard'
   allowedEmailDomains: string
   autoLockdownThreshold: number
+  desktopNotifications: 'important-only' | 'all-blocks' | 'off'
 }
 
 export interface SessionState {

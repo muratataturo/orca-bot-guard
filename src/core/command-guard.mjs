@@ -239,6 +239,7 @@ function scanReferencedFile(entry, cwd, homeDir, config) {
     const scan = scanSecretsAndPII(text, {
       piiStrictness: config?.piiStrictness,
       allowedEmailDomains: config?.allowedEmailDomains,
+      customRules: config?.customRules,
       checkInjection: false
     })
     if (scan.hasSecret || scan.hasPII || scan.hasExfil) {
@@ -352,6 +353,7 @@ export function evaluateArgv(binary, argv, { cwd = process.cwd(), homeDir = os.h
   const argScan = scanSecretsAndPII(joinedArgs, {
     piiStrictness: config?.piiStrictness,
     allowedEmailDomains: config?.allowedEmailDomains,
+    customRules: config?.customRules,
     checkInjection: false
   })
   if (argScan.hasSecret || argScan.hasPII || argScan.hasExfil) {
@@ -370,6 +372,7 @@ export function evaluateArgv(binary, argv, { cwd = process.cwd(), homeDir = os.h
     const stdinScan = scanSecretsAndPII(stdinText, {
       piiStrictness: config?.piiStrictness,
       allowedEmailDomains: config?.allowedEmailDomains,
+      customRules: config?.customRules,
       checkInjection: false
     })
     if (stdinScan.hasSecret || stdinScan.hasPII || stdinScan.hasExfil) {
@@ -480,6 +483,7 @@ export function evaluateCommand(commandLine, { cwd = process.cwd(), homeDir = os
         const scan = scanSecretsAndPII(cmd, {
           piiStrictness: config?.piiStrictness,
           allowedEmailDomains: config?.allowedEmailDomains,
+          customRules: config?.customRules,
           checkInjection: false
         })
         if (scan.hasSecret || scan.hasPII || scan.hasExfil) {
@@ -531,7 +535,7 @@ export function evaluateCommand(commandLine, { cwd = process.cwd(), homeDir = os
       const codeFlagIdx = args.findIndex((a) => a === '-c' || a === '-e')
       if (codeFlagIdx >= 0 && args[codeFlagIdx + 1]) {
         const snippet = args[codeFlagIdx + 1]
-        if (/(?:\.ssh\/|\.aws\/credentials|\.config\/gcloud|keychains|orca-e2ee-keypair|agent-session-authority|antigravity-oauth-token|mcp_oauth_tokens|\.codex\/auth\.json|id_rsa|id_ed25519|(?:^|['"/\s])\.env(?!\.(?:example|sample|template|dist))(?:\.[A-Za-z0-9_-]+)?(?:['"\s)]|$))/i.test(snippet)) {
+        if (/(?:\.ssh\/|\.aws\/credentials|\.config\/gcloud|\.orca\/bot-guard|keychains|orca-e2ee-keypair|agent-session-authority|antigravity-oauth-token|mcp_oauth_tokens|\.codex\/auth\.json|id_rsa|id_ed25519|(?:^|['"/\s])\.env(?!\.(?:example|sample|template|dist))(?:\.[A-Za-z0-9_-]+)?(?:['"\s)]|$))/i.test(snippet)) {
           return {
             action: 'deny',
             layer: 'L2-secret-access',

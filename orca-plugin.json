@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "bot-guard",
   "name": "Bot Guard — DLP & PII Defense",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Multi-layer confidential data (DLP) and personal information (PII) defense-in-depth for all current and future Orca bots (native Rust engine).",
   "author": {
     "name": "muratataturo",
@@ -160,6 +160,23 @@
         "default": 2,
         "minimum": 1,
         "maximum": 10
+      },
+      {
+        "key": "desktopNotifications",
+        "title": "Block desktop notifications",
+        "description": "Show desktop notifications (with zero raw secrets/PII and a 30s cooldown per session) when Bot Guard blocks an action.",
+        "type": "string",
+        "default": "important-only",
+        "enum": [
+          "important-only",
+          "all-blocks",
+          "off"
+        ],
+        "enumLabels": [
+          "Important only (Egress, Stop & Lockdowns)",
+          "All blocked actions",
+          "Off"
+        ]
       }
     ]
   }

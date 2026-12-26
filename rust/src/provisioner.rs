@@ -1,5 +1,5 @@
 use crate::detector::{resolve_realish, scan_secrets_and_pii, ScanOptions};
-use crate::state_audit::GuardConfig;
+use crate::state_audit::{load_effective_bot_policy, GuardConfig};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -25,6 +25,9 @@ const CLAUDE_DENY_PATTERNS: &[&str] = &[
     "Read(~/.docker/config.json)",
     "Read(~/.config/gh/hosts.yml)",
     "Read(~/.codex/auth.json)",
+    "Read(~/.orca/bot-guard/**)",
+    "Edit(~/.orca/bot-guard/**)",
+    "Write(~/.orca/bot-guard/**)",
     "Read(**/*oauth-token*)",
     "Read(**/mcp_oauth_tokens.json)",
     "Read(**/orca-e2ee-keypair.json)",
@@ -471,7 +474,7 @@ pub fn uninstall_host_integration(home_dir: &Path, preserve_audit: bool) -> Valu
         if !preserve_audit {
             removed_runtime = fs::remove_dir_all(&guard_dir).is_ok();
         } else {
-            for sub in ["bin", "src", "state", "config.json"] {
+            for sub in ["bin", "src", "state", "policies", "config.json"] {
                 let target = guard_dir.join(sub);
                 if target.is_dir() {
                     let _ = fs::remove_dir_all(target);
@@ -491,7 +494,7 @@ pub fn uninstall_host_integration(home_dir: &Path, preserve_audit: bool) -> Valu
     })
 }
 
-pub fn scan_bot_memory_dir(bot_dir: &Path, cfg: &GuardConfig) -> Vec<MemoryFinding> {
+pub fn scan_bot_memory_dir(bot_dir: &Path, opts: &ScanOptions) -> Vec<MemoryFinding> {
     let mut findings = Vec::new();
     let mut candidates: Vec<PathBuf> = Vec::new();
     let mem_md = bot_dir.join("MEMORY.md");
@@ -506,13 +509,13 @@ pub fn scan_bot_memory_dir(bot_dir: &Path, cfg: &GuardConfig) -> Vec<MemoryFindi
             }
         }
     }
-    let opts = ScanOptions {
+    let scan_opts = ScanOptions {
         check_injection: false,
-        ..cfg.to_scan_options(false)
+        ..opts.clone()
     };
     for p in candidates {
         if let Ok(txt) = fs::read_to_string(&p) {
-            let scan = scan_secrets_and_pii(&txt, &opts);
+            let scan = scan_secrets_and_pii(&txt, &scan_opts);
             if scan.has_secret || scan.has_pii || scan.has_exfil {
                 let mut labels: Vec<String> = Vec::new();
                 for f in &scan.findings {
@@ -575,7 +578,8 @@ pub fn list_orca_bots(home_dir: &Path, cfg: &GuardConfig) -> Vec<BotInfo> {
             && dir.join(".agents").join("rules").join("orca-bot-guard.md").exists()
             && dir.join("skills").join("orca-bot-guard").join("SKILL.md").exists()
             && dir.join(".orca-bot-guard.json").exists();
-        let mem = scan_bot_memory_dir(&dir, cfg);
+        let eff = load_effective_bot_policy(home_dir, cfg, &name);
+        let mem = scan_bot_memory_dir(&dir, &eff.to_scan_options(false));
         bots.push(BotInfo {
             id,
             name,

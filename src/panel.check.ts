@@ -6,11 +6,46 @@ const disclosure = [
   '~/.codex/hooks.json (merges orca-bot-guard hooks)',
   '~/Library/Application Support/Orca/codex-runtime-home/home/hooks.json (if present)',
   '~/.orca/bots/<bot>/{GEMINI.md, .agents/rules/orca-bot-guard.md, skills/orca-bot-guard/SKILL.md, .claude/settings.json, .orca-bot-guard.json}',
-  '~/.orca/bot-guard/{bin, shims/{orca,gh,curl}, config.json, audit.jsonl, state}'
+  '~/.orca/bot-guard/{bin, shims/{orca,gh,curl}, config.json, policies/, audit.jsonl, state}'
 ]
 
+const basePolicies = {
+  schemaVersion: 1,
+  globalRules: [
+    {
+      id: 'CUSTOM-CONFIDENTIAL-11112222',
+      kind: 'keyword' as const,
+      category: 'secret' as const,
+      pattern: 'PROJECT-OMEGA',
+      label: 'CONFIDENTIAL',
+      caseInsensitive: false,
+      enabled: true
+    }
+  ],
+  botPolicies: {
+    'demo-bot': {
+      botName: 'demo-bot',
+      mode: 'enforce' as const,
+      piiStrictness: 'strict' as const,
+      emailDomainPolicy: 'extend' as const,
+      allowedEmailDomains: 'corp.example.co.jp',
+      customRules: [
+        {
+          id: 'CUSTOM-CUSTOMER_ID-33334444',
+          kind: 'regex' as const,
+          category: 'pii' as const,
+          pattern: 'CUST-\\d{8}',
+          label: 'CUSTOMER_ID',
+          caseInsensitive: false,
+          enabled: true
+        }
+      ]
+    }
+  }
+}
+
 const baseSummary = {
-  version: '0.4.0',
+  version: '0.5.0',
   engine: 'rust-native' as const,
   nativeBinaryPath: '/tmp/.orca/bot-guard/bin/orca-bot-guard',
   hostIntegrationInstalled: true,
@@ -22,8 +57,10 @@ const baseSummary = {
     scope: 'bots-only' as const,
     piiStrictness: 'strict' as const,
     allowedEmailDomains: 'example.com,example.org,users.noreply.github.com',
-    autoLockdownThreshold: 2
+    autoLockdownThreshold: 2,
+    desktopNotifications: 'important-only' as const
   },
+  policies: basePolicies,
   hooks: [
     { agent: 'antigravity', path: '~/.gemini/config/hooks.json', installed: true },
     { agent: 'claude-code', path: '~/.claude/settings.json', installed: true },
@@ -52,6 +89,7 @@ export default defineCheck({
         ...baseSummary,
         hostIntegrationInstalled: false,
         config: { ...baseSummary.config, hostIntegrationEnabled: false },
+        policies: { schemaVersion: 1, globalRules: [], botPolicies: {} },
         hooks: baseSummary.hooks.map((h) => ({ ...h, installed: false })),
         bots: baseSummary.bots.map((b) => ({ ...b, provisioned: false }))
       })
@@ -61,6 +99,15 @@ export default defineCheck({
     requests: {
       'guard.getState': () => baseSummary
     }
+  },
+  policiesTab: {
+    requests: {
+      'guard.getState': () => baseSummary
+    },
+    act: [
+      { select: { label: 'Bot Guard sections' }, value: 'policies' },
+      { select: { label: 'Policy scope' }, value: 'demo-bot' }
+    ]
   },
   withBlockedEvents: {
     requests: {
