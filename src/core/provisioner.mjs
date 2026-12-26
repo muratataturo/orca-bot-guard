@@ -24,7 +24,12 @@ export const NATIVE_RELEASE_TAG = 'native-v0.5.0'
 
 // Per-target SHA-256 digests of immutable native-v0.5.0 GitHub Release tarballs.
 // Verified fail-closed before extracting or executing any downloaded binary.
-export const RELEASE_ARCHIVE_SHA256 = Object.freeze({})
+export const RELEASE_ARCHIVE_SHA256 = Object.freeze({
+  'aarch64-apple-darwin': '1d1843c5feecab4c24504d6108e30d5094b3872049b3a797252bfd36790f377d',
+  'x86_64-apple-darwin': '7f4eece4c12819e72652df5c6c6423fd31e152d6c57ea0dad88da2e0cfdad70d',
+  'x86_64-unknown-linux-gnu': 'd4ddad2a83c8bcd50b3550d2ed4eb2c3dc840c8f8a4756a9ffc3bff468766774',
+  'aarch64-unknown-linux-gnu': '74c8883710307133524789d37fc1958b2280da4ef39010b90405a5d320fbe1f4'
+})
 
 export const HOST_TARGET_PATHS_DISCLOSURE = [
   '~/.gemini/config/hooks.json (merges orca-bot-guard hooks)',
