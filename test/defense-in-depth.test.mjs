@@ -915,3 +915,55 @@ test('v0.5.1: JS hook logs matchSource, egressMeta, nearMisses, recoveredFromRul
     fs.rmSync(home, { recursive: true, force: true })
   }
 })
+
+test('evolution-check counts actionable items, ignores clean allows, recommends bump, and advances cursor', () => {
+  const home = makeTempHome()
+  const script = path.join(REPO_ROOT, 'scripts', 'evolution-check.mjs')
+  try {
+    // Seed 2 historical deny events before init
+    appendAudit({ botName: 'alpha-bot', agent: 'antigravity', layer: 'L2-secret-access', surface: 'shell', event: 'PreToolUse', decision: 'deny', ruleIds: ['PATH-PRIVATE-KEY'], summary: 'old 1' }, home)
+    appendAudit({ botName: 'alpha-bot', agent: 'antigravity', layer: 'L3-egress', surface: 'orca-slack-post', event: 'PreToolUse', decision: 'deny', ruleIds: ['PII-EMAIL'], summary: 'old 2' }, home)
+
+    const initRes = spawnSync(process.execPath, [script, 'init', '--home', home], { encoding: 'utf8' })
+    assert.equal(initRes.status, 0, initRes.stderr)
+    const cursor = JSON.parse(initRes.stdout)
+    assert.equal(cursor.lastReviewedAuditLines, 2)
+
+    // Add 10 completely clean allowed egress records + 4 actionable records
+    for (let i = 0; i < 10; i++) {
+      appendAudit({ botName: 'alpha-bot', agent: 'antigravity', layer: 'L3-egress', surface: 'orca-slack-post', event: 'PreToolUse', decision: 'allow', matchSource: 'referenced-file', ruleIds: [], egressMeta: { chars: 40, urls: 0, files: 1 }, summary: 'ok' }, home)
+    }
+    appendAudit({ botName: 'alpha-bot', agent: 'antigravity', layer: 'L3-egress', surface: 'orca-slack-post', event: 'PreToolUse', decision: 'allow', matchSource: 'referenced-file', ruleIds: [], nearMisses: ['NM-STRUCTURED-KV-LINE'], egressMeta: { chars: 50, urls: 0, files: 1 }, summary: 'nm 1' }, home)
+    appendAudit({ botName: 'alpha-bot', agent: 'antigravity', layer: 'L3-egress', surface: 'orca-slack-post', event: 'PreToolUse', decision: 'allow', matchSource: 'referenced-file', ruleIds: [], nearMisses: ['NM-STRUCTURED-KV-LINE'], egressMeta: { chars: 50, urls: 0, files: 1 }, summary: 'nm 2' }, home)
+    appendAudit({ botName: 'alpha-bot', agent: 'antigravity', layer: 'L3-egress', surface: 'orca-slack-post', event: 'PreToolUse', decision: 'deny', matchSource: 'inline-args', ruleIds: ['PII-EMAIL'], summary: 'deny 1' }, home)
+    appendAudit({ botName: 'alpha-bot', agent: 'antigravity', layer: 'L3-egress', surface: 'orca-slack-post', event: 'PreToolUse', decision: 'allow', matchSource: 'referenced-file', ruleIds: [], recoveredFromRules: ['PII-EMAIL'], egressMeta: { chars: 30, urls: 0, files: 1 }, summary: 'rec 1' }, home)
+
+    // 4 actionable items (< 5) -> exit 1
+    const belowRes = spawnSync(process.execPath, [script, 'has-five', '--home', home], { encoding: 'utf8' })
+    assert.equal(belowRes.status, 1, belowRes.stdout)
+    assert.equal(JSON.parse(belowRes.stdout).actionableCount, 4)
+
+    // 5th actionable item (3rd NM-STRUCTURED-KV-LINE -> recommends minor) -> exit 0
+    appendAudit({ botName: 'alpha-bot', agent: 'antigravity', layer: 'L3-egress', surface: 'orca-slack-post', event: 'PreToolUse', decision: 'allow', matchSource: 'referenced-file', ruleIds: [], nearMisses: ['NM-STRUCTURED-KV-LINE'], egressMeta: { chars: 50, urls: 0, files: 1 }, summary: 'nm 3' }, home)
+
+    const readyRes = spawnSync(process.execPath, [script, 'has-five', '--home', home], { encoding: 'utf8' })
+    assert.equal(readyRes.status, 0, readyRes.stdout)
+    assert.equal(JSON.parse(readyRes.stdout).actionableCount, 5)
+
+    const repRes = spawnSync(process.execPath, [script, 'report', '--home', home], { encoding: 'utf8' })
+    assert.equal(repRes.status, 0, repRes.stderr)
+    const report = JSON.parse(repRes.stdout)
+    assert.equal(report.cleanAllowedSinceCursor, 10)
+    assert.equal(report.recommendedBump, 'minor')
+    assert.equal(report.windowInsights.falsePositiveSuspects.length, 1)
+
+    // Advance cursor -> back to exit 1
+    const advRes = spawnSync(process.execPath, [script, 'advance', '--home', home, '--decision', 'no-bump', '--note', 'test review'], { encoding: 'utf8' })
+    assert.equal(advRes.status, 0, advRes.stderr)
+    const afterRes = spawnSync(process.execPath, [script, 'has-five', '--home', home], { encoding: 'utf8' })
+    assert.equal(afterRes.status, 1, afterRes.stdout)
+    assert.equal(JSON.parse(afterRes.stdout).actionableCount, 0)
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
