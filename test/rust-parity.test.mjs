@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { inspectNearMisses, scanSecretsAndPII } from '../src/core/detector.mjs'
 import { loadPolicyStore, resolveEffectivePolicy, savePolicyStoreToDisk, validateCustomRule } from '../src/core/policy.mjs'
 import { listOrcaBots, syncHostEnvironment } from '../src/core/provisioner.mjs'
-import { computeGuardInsights, saveConfig, verifyAuditFile } from '../src/core/state-audit.mjs'
+import { computeGuardInsights, loadSessionState, saveConfig, verifyAuditFile } from '../src/core/state-audit.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, '..')
@@ -464,6 +464,122 @@ test('v0.5.1 JS and Rust parity: --text-file local path fix, near-misses, recove
     assert.equal(rustIns.nearMissEventCount, 1)
     assert.ok(rustIns.falsePositiveSuspects.some((fp) => fp.ruleId === localRule.id))
     assert.ok(rustIns.promotionCandidates.some((pc) => pc.label === 'JP_PASSWORD' && pc.reason === 'defined-in-multiple-bots'))
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+function spawnRustHookAsync(home, agent, event, payload) {
+  return new Promise((resolve, reject) => {
+    const env = { ...process.env, ORCA_BOT_GUARD_HOME: home }
+    const child = spawn(RUST_BIN, ['hook', '--agent', agent, '--event', event], { env, stdio: ['pipe', 'pipe', 'pipe'] })
+    let out = ''
+    let err = ''
+    child.stdout.on('data', (c) => { out += c })
+    child.stderr.on('data', (c) => { err += c })
+    child.on('error', reject)
+    child.on('close', (code) => {
+      if (code !== 0) return reject(new Error(`rust hook exited ${code}: ${err}`))
+      try {
+        resolve(JSON.parse(out.trim() || '{}'))
+      } catch (e) {
+        reject(new Error(`invalid json: ${out} (${e})`))
+      }
+    })
+    child.stdin.end(JSON.stringify(payload))
+  })
+}
+
+test('v0.5.2 JS and Rust parity: near-miss precision tuning and parallel SessionState serialization', { skip: !hasRustBin }, async () => {
+  const home = makeTempHome()
+  try {
+    const botDir = path.join(home, '.orca', 'bots', 'rust-bot')
+    saveConfig({ hostIntegrationEnabled: true, mode: 'enforce', scope: 'bots-only', autoLockdownThreshold: 5 }, home)
+
+    // 1. Near-miss precision parity across benign and positive cases
+    const nmCases = [
+      '集計対象日: 2026-12-28 (2026-12 月次)',
+      '[注文詳細](https://dashboard.example.com/orders)',
+      '初期パスワード: [REDACTED:ACCOUNT_PASSWORD]（マスク済）',
+      '初期パスワード: `[REDACTED:ACCOUNT_PASSWORD:ab12cd]` (変更済)',
+      'パスワード: ******** / 連絡先: （非公開）',
+      '注文ステータス: 決済完了 / 請求金額: 19,800円 / アカウント状態: 有効 / order status: paid / billing amount: $50',
+      '顧客名: 山田太郎',
+      '初期パスワード: TempPass99',
+      '注文ステータス: 完了 / 氏名: 佐藤花子',
+      'code 1234-5678-90',
+      'order #1234567890'
+    ]
+    for (let i = 0; i < nmCases.length; i++) {
+      const fpath = path.join(home, `nm_${i}.md`)
+      fs.writeFileSync(fpath, nmCases[i])
+      const res = runRustHook(home, 'antigravity', 'PreToolUse', {
+        conversationId: `nm-par-${i}`,
+        cwd: botDir,
+        toolCall: { id: `nm${i}`, name: 'run_command', args: { CommandLine: `orca slack post -c C1 --text-file ${fpath}` } }
+      })
+      assert.equal(res.decision, 'allow', `expected allow for case ${i}: ${nmCases[i]}`)
+    }
+    const auditLines = fs
+      .readFileSync(path.join(home, '.orca', 'bot-guard', 'audit.jsonl'), 'utf8')
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((l) => JSON.parse(l))
+    assert.equal(auditLines.length, nmCases.length)
+    for (let i = 0; i < nmCases.length; i++) {
+      const jsNm = inspectNearMisses(nmCases[i])
+      const rustNm = auditLines[i].nearMisses || []
+      assert.deepEqual(rustNm, jsNm, `nearMiss mismatch for case ${i}: ${nmCases[i]}`)
+    }
+
+    // 2. Parallel recovery + dedup keys
+    const cleanFile = path.join(home, 'clean_par.md')
+    fs.writeFileSync(cleanFile, '注文ステータス: 完了（変更済）')
+    const deny1 = await spawnRustHookAsync(home, 'antigravity', 'PreToolUse', {
+      conversationId: 'r-par-rec',
+      cwd: botDir,
+      toolCall: { id: 'rd0', name: 'run_command', args: { CommandLine: 'orca slack post -c C1 -m "user@acme.co.jp"' } }
+    })
+    assert.equal(deny1.decision, 'deny')
+
+    const retries = await Promise.all(
+      ['rp1', 'rp2', 'rp3'].map((id) =>
+        spawnRustHookAsync(home, 'antigravity', 'PreToolUse', {
+          conversationId: 'r-par-rec',
+          cwd: botDir,
+          toolCall: { id, name: 'run_command', args: { CommandLine: `orca slack post -c C1 --text-file ${cleanFile}` } }
+        })
+      )
+    )
+    for (const r of retries) assert.equal(r.decision, 'allow')
+
+    const jsIns = computeGuardInsights(home)
+    const rustInsRes = runRust(['insights'], { home })
+    assert.equal(rustInsRes.status, 0, rustInsRes.stderr)
+    const rustIns = JSON.parse(rustInsRes.stdout)
+    assert.deepEqual(rustIns, jsIns)
+    assert.equal(rustIns.recoveryCount, 1)
+
+    const recState = loadSessionState('r-par-rec', home)
+    for (const k of ['pre:rp1', 'pre:rp2', 'pre:rp3']) {
+      assert.ok(k in recState.recentEvents, `missing dedup key ${k}: ${JSON.stringify(recState.recentEvents)}`)
+    }
+
+    // 3. Parallel deny lockdown
+    saveConfig({ hostIntegrationEnabled: true, mode: 'enforce', scope: 'bots-only', autoLockdownThreshold: 2 }, home)
+    const locks = await Promise.all(
+      ['rl1', 'rl2'].map((id) =>
+        spawnRustHookAsync(home, 'antigravity', 'PreToolUse', {
+          conversationId: 'r-par-lock',
+          cwd: botDir,
+          toolCall: { id, name: 'run_command', args: { CommandLine: 'orca slack post -c C1 -m "user@acme.co.jp"' } }
+        })
+      )
+    )
+    for (const r of locks) assert.equal(r.decision, 'deny')
+    const lockState = loadSessionState('r-par-lock', home)
+    assert.equal(lockState.denyCount, 2)
+    assert.equal(lockState.lockedDown, true)
   } finally {
     fs.rmSync(home, { recursive: true, force: true })
   }

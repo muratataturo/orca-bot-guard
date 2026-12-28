@@ -41,6 +41,15 @@ fs.writeFileSync(
   'utf8'
 )
 
+// 4b. Update NATIVE_RELEASE_TAG in src/core/provisioner.mjs (RELEASE_ARCHIVE_SHA256 is pinned after Release Binaries completes)
+const provPath = path.join(ROOT, 'src', 'core', 'provisioner.mjs')
+const provTxt = fs.readFileSync(provPath, 'utf8')
+fs.writeFileSync(
+  provPath,
+  provTxt.replace(/^export const NATIVE_RELEASE_TAG = 'native-v[^']+'/m, `export const NATIVE_RELEASE_TAG = 'native-v${version}'`),
+  'utf8'
+)
+
 // 5. Build & verify Rust + Node + Orca plugin checks
 execFileSync('cargo', ['test', '--manifest-path', 'rust/Cargo.toml'], {
   cwd: ROOT,

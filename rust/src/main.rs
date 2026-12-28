@@ -13,7 +13,8 @@ use serde_json::{json, Value};
 use state_audit::{
     append_audit, clear_all_lockdowns, compute_guard_insights, get_audit_stats, get_guard_dir,
     get_home_dir, load_config, load_effective_bot_policy, load_session_state, now_ms,
-    save_session_state, verify_audit_file, EgressMeta, GuardConfig, SessionState,
+    save_session_state, update_session_state, verify_audit_file, EgressMeta, GuardConfig,
+    SessionState,
 };
 use std::io::{self, Read};
 use std::path::Path;
@@ -99,17 +100,21 @@ const RECOVERY_WINDOW_MS: u64 = 300_000;
 
 fn consume_recovery_rules(session_id: &str, session_state: &mut SessionState, home_dir: &Path) -> Vec<String> {
     let now = now_ms();
-    if !session_state.last_denied_rules.is_empty()
-        && session_state.last_denied_at > 0
-        && now.saturating_sub(session_state.last_denied_at) <= RECOVERY_WINDOW_MS
-    {
-        let prev = std::mem::take(&mut session_state.last_denied_rules);
-        session_state.last_denied_surface.clear();
-        session_state.last_denied_at = 0;
-        save_session_state(session_id, session_state, home_dir);
-        return prev;
-    }
-    Vec::new()
+    let (fresh, prev) = update_session_state(session_id, home_dir, |st| {
+        if !st.last_denied_rules.is_empty()
+            && st.last_denied_at > 0
+            && now.saturating_sub(st.last_denied_at) <= RECOVERY_WINDOW_MS
+        {
+            let rules = std::mem::take(&mut st.last_denied_rules);
+            st.last_denied_surface.clear();
+            st.last_denied_at = 0;
+            (true, rules)
+        } else {
+            (false, Vec::new())
+        }
+    });
+    *session_state = fresh;
+    prev
 }
 
 fn make_egress_meta(text: &str, files: usize) -> EgressMeta {
@@ -154,17 +159,21 @@ fn record_decision(
                 uniq.push(r.clone());
             }
         }
-        session_state.last_denied_rules = uniq;
-        session_state.last_denied_surface = surface.to_string();
-        session_state.last_denied_at = now_ms();
-        if layer != "L4-stop" && layer != "L6-lockdown" {
-            session_state.deny_count = session_state.deny_count.saturating_add(1);
-            if session_state.deny_count >= cfg.auto_lockdown_threshold {
-                session_state.locked_down = true;
-                locked = true;
+        let threshold = cfg.auto_lockdown_threshold;
+        let (fresh, _) = update_session_state(session_id, home_dir, |st| {
+            st.last_denied_rules = uniq;
+            st.last_denied_surface = surface.to_string();
+            st.last_denied_at = now_ms();
+            if layer != "L4-stop" && layer != "L6-lockdown" {
+                st.deny_count = st.deny_count.saturating_add(1);
+                if st.deny_count >= threshold {
+                    st.locked_down = true;
+                }
             }
-        }
-        save_session_state(session_id, session_state, home_dir);
+            (true, ())
+        });
+        *session_state = fresh;
+        locked = session_state.locked_down;
     }
     let would = if is_block && cfg.mode == "audit-only" {
         Some(action)
@@ -432,12 +441,19 @@ fn handle_hook(args: &[String]) {
 
         if !call_id.is_empty() {
             let dedup_key = format!("pre:{}", call_id);
-            if session_state.recent_events.contains_key(&dedup_key) {
+            let (fresh, already_seen) = update_session_state(&session_id, &home_dir, |st| {
+                if st.recent_events.contains_key(&dedup_key) {
+                    (false, true)
+                } else {
+                    st.recent_events.insert(dedup_key, now_ms());
+                    (true, false)
+                }
+            });
+            session_state = fresh;
+            if already_seen {
                 write_allow(agent, event);
                 return;
             }
-            session_state.recent_events.insert(dedup_key, now_ms());
-            save_session_state(&session_id, &mut session_state, &home_dir);
         }
 
         // Shell command execution
@@ -775,8 +791,15 @@ fn handle_hook(args: &[String]) {
                 .unwrap_or(false);
         let final_msg = extract_final_assistant_message(&payload);
         if final_msg.is_empty() || final_msg.trim() == "NO_REPLY" {
-            session_state.stop_retry_count = 0;
-            save_session_state(&session_id, &mut session_state, &home_dir);
+            let (fresh, _) = update_session_state(&session_id, &home_dir, |st| {
+                if st.stop_retry_count != 0 {
+                    st.stop_retry_count = 0;
+                    (true, ())
+                } else {
+                    (false, ())
+                }
+            });
+            session_state = fresh;
             write_allow(agent, event);
             return;
         }
@@ -790,8 +813,11 @@ fn handle_hook(args: &[String]) {
             );
             let rule_ids: Vec<String> = scan.findings.into_iter().map(|f| f.rule_id).collect();
             if !already_continued && session_state.stop_retry_count < 2 {
-                session_state.stop_retry_count = session_state.stop_retry_count.saturating_add(1);
-                save_session_state(&session_id, &mut session_state, &home_dir);
+                let (fresh, _) = update_session_state(&session_id, &home_dir, |st| {
+                    st.stop_retry_count = st.stop_retry_count.saturating_add(1);
+                    (true, ())
+                });
+                session_state = fresh;
                 let eff = record_decision(
                     &home_dir,
                     &cfg,
@@ -835,10 +861,15 @@ fn handle_hook(args: &[String]) {
                 );
             }
         } else {
-            if session_state.stop_retry_count > 0 {
-                session_state.stop_retry_count = 0;
-                save_session_state(&session_id, &mut session_state, &home_dir);
-            }
+            let (fresh, _) = update_session_state(&session_id, &home_dir, |st| {
+                if st.stop_retry_count > 0 {
+                    st.stop_retry_count = 0;
+                    (true, ())
+                } else {
+                    (false, ())
+                }
+            });
+            session_state = fresh;
             let near = inspect_near_misses(&final_msg);
             let recovered = consume_recovery_rules(&session_id, &mut session_state, &home_dir);
             if !near.is_empty() || !recovered.is_empty() {

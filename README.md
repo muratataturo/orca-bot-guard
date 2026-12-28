@@ -2,7 +2,7 @@
 
 **すべての既存・新規 Orca Bots に機密情報（シークレット・鍵・トークン）と個人情報（PII）の漏えいを防ぐ 7 層多層防御を導入する、Rust ネイティブエンジン搭載 Orca Extension です。**
 
-Multi-layer DLP & PII defense-in-depth extension for **all current and future Orca bots** (`~/.orca/bots/*`), powered by a linear-time $O(N)$ **native Rust core binary** (`v0.5.1`) with automatic JS fallback.
+Multi-layer DLP & PII defense-in-depth extension for **all current and future Orca bots** (`~/.orca/bots/*`), powered by a linear-time $O(N)$ **native Rust core binary** (`v0.5.2`) with automatic JS fallback.
 
 ---
 
@@ -19,14 +19,15 @@ Multi-layer DLP & PII defense-in-depth extension for **all current and future Or
 
 ---
 
-## 主な機能（`v0.5.0` – `v0.5.1`）
+## 主な機能（`v0.5.0` – `v0.5.2`）
 
 - **難読化耐性デコード（JS / Rust 完全パリティ）**: 全角英数・ゼロ幅文字・数字隣接ダッシュ正規化（カタカナ保持）、URL `%XX` デコード（`OBF-URL-ENCODED`）、厳密 Base64/Base64URL デコード（`OBF-BASE64`）。
 - **Bot 別ポリシー & カスタム NG ルール**: Global（`_global.json`）+ Bot 別（`<bot>.json`）の追加式キーワード / 線形時間 ReDoS 検証済み正規表現ルール（`(?:...)?` 安全グループ対応）、`mode` / `piiStrictness` / メールドメイン許可リスト上書き（`extend` / `replace`）、`~/.orca/bot-guard/` 自己改ざん防止（`PATH-GUARD-CONFIG`）。
 - **In-App MCP / WebFetch 防御 & デスクトップ通知**: Host Integration OFF 時も `agent.tool.before` で `mcp__*` / `WebFetch` / `WebSearch` を保護し、重要遮断時は生データゼロ・30秒クールダウンで通知。
-- **問題駆動サイクル向け観測基盤（`v0.5.1`・設定追加ゼロ・生データゼロ）**:
+- **問題駆動サイクル向け観測基盤（`v0.5.1` – `v0.5.2`・設定追加ゼロ・生データゼロ）**:
   - `--text-file` 等のローカルファイルパス引数を本文スキャンから除外し、参照ファイル中身のみ深部検査することで誤検知を解消。
-  - `matchSource`（検知元）・`egressMeta`（通過文字数/URL数/ファイル数）・`recoveredFromRules`（5分以内のリトライ通過）・`nearMisses`（すり抜け構造シグナル 5 種）を `audit.jsonl` に記録。
+  - `SessionState` の排他ロック＋原子的リネーム（JS / Rust）により、並列 `PreToolUse` 呼び出し時の `recoveredFromRules` 多重計上・`recentEvents` 上書き・`denyCount` 欠落を防止（`v0.5.2`）。
+  - `matchSource`（検知元）・`egressMeta`（通過文字数/URL数/ファイル数）・`recoveredFromRules`（5分以内のリトライ通過）・`nearMisses`（すり抜け構造シグナル 5 種；日付・Markdown URL・マスク済/非機密サマリキー除外済み）を `audit.jsonl` に記録。
   - `orca-bot-guard insights`（JS / Rust）およびパネルの **「Audit & Insights」** タブで、誤検知疑い・ニアミス・複数 Bot 共通の昇格候補を一覧表示。
   - Host Integration 有効時は `policies/` / `config.json` の変更を定期ポーリングで自動ホットリロード。
 
@@ -52,10 +53,10 @@ Multi-layer DLP & PII defense-in-depth extension for **all current and future Or
 
 ```bash
 # 最新リリースタグからインストール（初回は承認フィンガープリントが返ります）
-orca plugin install muratataturo/orca-bot-guard@v0.5.1 --json
+orca plugin install muratataturo/orca-bot-guard@v0.5.2 --json
 
 # 表示された権限・公開元を確認した上で、返されたフィンガープリントで承認
-orca plugin install muratataturo/orca-bot-guard@v0.5.1 --approve <fingerprint> --json
+orca plugin install muratataturo/orca-bot-guard@v0.5.2 --approve <fingerprint> --json
 
 # アップデート（バージョン管理）
 orca plugin update muratataturo.bot-guard --json
@@ -104,7 +105,7 @@ npm test                  # JS + Rust パリティ E2E テスト実行
 npm run validate          # orca plugin validate
 npm run plugin-test       # orca plugin test（Panel + Worker + Core + Rust）
 npm run check             # orca plugin check（全パネルシナリオ描画検証）
-node scripts/release.mjs 0.5.1 --tag  # バージョン同期更新（manifest/package/version/Cargo.toml）・全検証・タグ作成
+node scripts/release.mjs 0.5.2 --tag  # バージョン同期更新（manifest/package/version/Cargo.toml）・全検証・タグ作成
 ```
 
 ## License

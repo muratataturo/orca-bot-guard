@@ -1472,9 +1472,12 @@ struct NearMissPatterns {
     re_url: Regex,
     re_url_query: Regex,
     re_token: Regex,
+    re_redact_tag: Regex,
     re_kv_line: Regex,
+    re_benign_key_suffix: Regex,
+    re_masked_val: Regex,
     re_digits: Regex,
-    re_date8: Regex,
+    re_date: Regex,
 }
 
 fn near_miss_patterns() -> &'static NearMissPatterns {
@@ -1484,12 +1487,51 @@ fn near_miss_patterns() -> &'static NearMissPatterns {
         re_url: Regex::new(r#"(?i)https?://[^\s"'<>)\]]+"#).unwrap(),
         re_url_query: Regex::new(r#"(?i)https?://[^\s"'<>)\]]+\?[^\s"'<>)\]]+=[^\s"'<>)\]]+"#).unwrap(),
         re_token: Regex::new(r"[A-Za-z0-9_-]{24,}").unwrap(),
+        re_redact_tag: Regex::new(r"\[REDACTED:[A-Z0-9_]+(?::[a-f0-9]{4,16})?\]").unwrap(),
         re_kv_line: Regex::new(
-            r"(?i)(?:顧客|購入者|申込者|契約者|請求|注文|口座|名義|氏名|連絡先|アカウント|会員|番号|パスワード|トークン|シークレット|\b(?:customer|account|billing|invoice|order|client|member|user_id|account_id|secret|token|key|pass)\b)[^\r\n:：=]{0,16}[:：=][ \t\u{3000}]*[^\s\r\n]{2,}"
+            r"(?i)(?:顧客|購入者|申込者|契約者|請求|注文|口座|名義|氏名|連絡先|アカウント|会員|番号|パスワード|トークン|シークレット|\b(?:customer|account|billing|invoice|order|client|member|user_id|account_id|secret|token|key|pass)\b)([^\r\n:：=]{0,16})[:：=][ \t\u{3000}]*([^\s\r\n]{2,})"
+        ).unwrap(),
+        re_benign_key_suffix: Regex::new(
+            r"(?i)(?:状態|状況|ステータス|金額|合計|小計|総額|料金|単価|件数|回数|人数|日時|日付|時刻|期間|期限|プラン|種別|区分|結果|有無|可否|設定|方法|チャネル|リンク|画面|一覧|(?:^|[^A-Za-z0-9])(?:status|state|stage|amount|total|subtotal|price|fee|count|date|time|timestamp|period|plan|type|kind|result|mode|method|url|link|channel|list|summary))$"
+        ).unwrap(),
+        re_masked_val: Regex::new(
+            r"(?i)^(?:[*＊•●○×xXー\-]{3,}|<REDACTED>|<MASKED>|\[REDACTED\]|\[MASKED\]|[（(\[【]?(?:マスク済み?|非公開|非表示|省略|伏字|削除済み?|なし|無し|未設定|未登録|該当なし|不明|none|null|n/a|redacted|masked|hidden|omitted)[）)\]】]?)$"
         ).unwrap(),
         re_digits: Regex::new(r"\d{3,6}(?:-\d{2,6}){1,3}|\d{8,19}").unwrap(),
-        re_date8: Regex::new(r"^20\d{6}$").unwrap(),
+        re_date: Regex::new(
+            r"^(?:19|20)\d{2}(?:-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01]))?|(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))$"
+        ).unwrap(),
     })
+}
+
+fn has_structured_kv_near_miss(raw_text: &str) -> bool {
+    let nm = near_miss_patterns();
+    let tagged = nm.re_redact_tag.replace_all(raw_text, "__OBG_REDACTED__");
+    let stripped = strip_benign_tokens(&tagged);
+    let kv_text = nm.re_url.replace_all(&stripped, " ");
+    for caps in nm.re_kv_line.captures_iter(&kv_text) {
+        let suffix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        let clean_suffix = suffix.trim_end_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '`' | '*' | '_' | '\'' | '"' | '~' | ']' | ')' | '）')
+        });
+        if nm.re_benign_key_suffix.is_match(clean_suffix) {
+            continue;
+        }
+        let raw_val = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+        if raw_val.contains("__OBG_REDACTED__") {
+            continue;
+        }
+        let clean_val = raw_val
+            .trim_start_matches(|c: char| matches!(c, '`' | '*' | '_' | '\'' | '"' | '~'))
+            .trim_end_matches(|c: char| {
+                matches!(c, '`' | '*' | '_' | '\'' | '"' | '~' | ',' | '.' | '、' | '。')
+            });
+        if clean_val.chars().count() < 2 || nm.re_masked_val.is_match(clean_val) {
+            continue;
+        }
+        return true;
+    }
+    false
 }
 
 fn is_high_entropy_token(tok: &str) -> bool {
@@ -1540,14 +1582,14 @@ pub fn inspect_near_misses(raw_text: &str) -> Vec<String> {
             break;
         }
     }
-    if nm.re_kv_line.is_match(&cleaned) {
+    if has_structured_kv_near_miss(raw_text) {
         signals.push("NM-STRUCTURED-KV-LINE".to_string());
     }
 
     let bytes = no_urls.as_bytes();
     for m in nm.re_digits.find_iter(&no_urls) {
         let val = m.as_str();
-        if nm.re_date8.is_match(val) {
+        if nm.re_date.is_match(val) {
             continue;
         }
         if m.start() > 0 && is_nm_adj(bytes[m.start() - 1]) {

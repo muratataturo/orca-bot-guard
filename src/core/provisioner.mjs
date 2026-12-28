@@ -21,7 +21,7 @@ import { VERSION } from './version.mjs'
 const RELEASE_REPO = 'muratataturo/orca-bot-guard'
 const MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024
 
-export const NATIVE_RELEASE_TAG = 'native-v0.5.1'
+export const NATIVE_RELEASE_TAG = 'native-v0.5.2'
 
 // Per-target SHA-256 digests of immutable native-v0.5.1 GitHub Release tarballs.
 // Verified fail-closed before extracting or executing any downloaded binary.

@@ -862,10 +862,31 @@ export function isBotMemoryPath(targetPath, homeDir = os.homedir()) {
 const RE_NM_URL = /https?:\/\/[^\s"'<>)\]]+/gi
 const RE_NM_URL_QUERY = /https?:\/\/[^\s"'<>)\]]+\?[^\s"'<>)\]]+=[^\s"'<>)\]]+/i
 const RE_NM_TOKEN = /[A-Za-z0-9_-]{24,}/g
-const RE_NM_KV_LINE = /(?:顧客|購入者|申込者|契約者|請求|注文|口座|名義|氏名|連絡先|アカウント|会員|番号|パスワード|トークン|シークレット|\b(?:customer|account|billing|invoice|order|client|member|user_id|account_id|secret|token|key|pass)\b)[^\r\n:：=]{0,16}[:：=][ \t　]*[^\s\r\n]{2,}/i
+const RE_NM_REDACT_TAG = /\[REDACTED:[A-Z0-9_]+(?::[a-f0-9]{4,16})?\]/g
+const RE_NM_KV_LINE = /(?:顧客|購入者|申込者|契約者|請求|注文|口座|名義|氏名|連絡先|アカウント|会員|番号|パスワード|トークン|シークレット|\b(?:customer|account|billing|invoice|order|client|member|user_id|account_id|secret|token|key|pass)\b)([^\r\n:：=]{0,16})[:：=][ \t　]*([^\s\r\n]{2,})/gi
+const RE_NM_BENIGN_KEY_SUFFIX = /(?:状態|状況|ステータス|金額|合計|小計|総額|料金|単価|件数|回数|人数|日時|日付|時刻|期間|期限|プラン|種別|区分|結果|有無|可否|設定|方法|チャネル|リンク|画面|一覧|(?:^|[^A-Za-z0-9])(?:status|state|stage|amount|total|subtotal|price|fee|count|date|time|timestamp|period|plan|type|kind|result|mode|method|url|link|channel|list|summary))$/i
+const RE_NM_MASKED_VAL = /^(?:[*＊•●○×xXー\-]{3,}|<REDACTED>|<MASKED>|\[REDACTED\]|\[MASKED\]|[（(\[【]?(?:マスク済み?|非公開|非表示|省略|伏字|削除済み?|なし|無し|未設定|未登録|該当なし|不明|none|null|n\/a|redacted|masked|hidden|omitted)[）)\]】]?)$/i
 const RE_NM_DIGITS = /\d{3,6}(?:-\d{2,6}){1,3}|\d{8,19}/g
-const RE_NM_DATE8 = /^20\d{6}$/
+const RE_NM_DATE = /^(?:19|20)\d{2}(?:-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01]))?|(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))$/
 const RE_NM_ADJ = /[A-Za-z0-9_.-]/
+
+function hasStructuredKvNearMiss(rawText) {
+  const tagged = String(rawText ?? '').replace(RE_NM_REDACT_TAG, '__OBG_REDACTED__')
+  const stripped = stripBenignTokens(tagged)
+  const kvText = stripped.replace(RE_NM_URL, ' ')
+  const re = new RegExp(RE_NM_KV_LINE.source, 'gi')
+  let m
+  while ((m = re.exec(kvText)) !== null) {
+    const cleanSuffix = m[1].replace(/[\s`*_'"~\])）]+$/u, '')
+    if (RE_NM_BENIGN_KEY_SUFFIX.test(cleanSuffix)) continue
+    const rawVal = m[2]
+    if (rawVal.includes('__OBG_REDACTED__')) continue
+    const cleanVal = rawVal.replace(/^[`*_'"~]+|[`*_'"~,.、。]+$/gu, '')
+    if (cleanVal.length < 2 || RE_NM_MASKED_VAL.test(cleanVal)) continue
+    return true
+  }
+  return false
+}
 
 function isHighEntropyToken(tok) {
   let upper = 0
@@ -912,17 +933,17 @@ export function inspectNearMisses(rawText) {
   }
 
   // 4. Structured key-value line mentioning customer/account/billing/auth terms
-  if (RE_NM_KV_LINE.test(cleaned)) {
+  if (hasStructuredKvNearMiss(rawText)) {
     signals.push('NM-STRUCTURED-KV-LINE')
   }
 
-  // 5. Standalone digit sequence (excluding 8-digit YYYYMMDD dates starting with 20)
+  // 5. Standalone digit sequence (excluding YYYYMMDD, YYYY-MM-DD, and YYYY-MM calendar dates)
   {
     const re = new RegExp(RE_NM_DIGITS.source, 'g')
     let m
     while ((m = re.exec(noUrls)) !== null) {
       const val = m[0]
-      if (RE_NM_DATE8.test(val)) continue
+      if (RE_NM_DATE.test(val)) continue
       const start = m.index
       const end = start + val.length
       if (start > 0 && RE_NM_ADJ.test(noUrls[start - 1])) continue

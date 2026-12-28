@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -26,7 +26,7 @@ import {
   validateHttpsDownloadUrl
 } from '../src/core/provisioner.mjs'
 import { VERSION } from '../src/core/version.mjs'
-import { appendAudit, clearAllLockdowns, computeGuardInsights, saveConfig, verifyAuditFile } from '../src/core/state-audit.mjs'
+import { appendAudit, clearAllLockdowns, computeGuardInsights, loadSessionState, saveConfig, verifyAuditFile } from '../src/core/state-audit.mjs'
 import { extractFinalAssistantMessage } from '../src/core/transcript.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -963,6 +963,116 @@ test('evolution-check counts actionable items, ignores clean allows, recommends 
     const afterRes = spawnSync(process.execPath, [script, 'has-five', '--home', home], { encoding: 'utf8' })
     assert.equal(afterRes.status, 1, afterRes.stdout)
     assert.equal(JSON.parse(afterRes.stdout).actionableCount, 0)
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+function spawnHookAsync(cmd, args, payload, env) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, { env, stdio: ['pipe', 'pipe', 'pipe'] })
+    let out = ''
+    let err = ''
+    child.stdout.on('data', (c) => { out += c })
+    child.stderr.on('data', (c) => { err += c })
+    child.on('error', reject)
+    child.on('close', (code) => {
+      if (code !== 0) return reject(new Error(`exit ${code}: ${err}`))
+      try {
+        resolve(JSON.parse(out.trim() || '{}'))
+      } catch (e) {
+        reject(new Error(`invalid json: ${out} (${e})`))
+      }
+    })
+    child.stdin.end(JSON.stringify(payload))
+  })
+}
+
+test('v0.5.2: inspectNearMisses ignores ISO dates, Markdown URLs, redacted/masked KVs, and benign status/amount keys while catching real slip-throughs', () => {
+  const benignCases = [
+    '集計対象日: 2026-12-28 (2026-12 月次)',
+    '[注文詳細](https://dashboard.example.com/orders)',
+    '初期パスワード: [REDACTED:ACCOUNT_PASSWORD]（マスク済）',
+    '初期パスワード: `[REDACTED:ACCOUNT_PASSWORD:ab12cd]` (変更済)',
+    'パスワード: ******** / 連絡先: （非公開）',
+    '注文ステータス: 決済完了 / 請求金額: 19,800円 / アカウント状態: 有効 / order status: paid / billing amount: $50'
+  ]
+  for (const text of benignCases) {
+    assert.deepEqual(inspectNearMisses(text), [], `expected no near-miss for: ${text}`)
+  }
+
+  for (const text of ['顧客名: 山田太郎', '初期パスワード: TempPass99', '注文ステータス: 完了 / 氏名: 佐藤花子']) {
+    assert.ok(inspectNearMisses(text).includes('NM-STRUCTURED-KV-LINE'), `expected NM-STRUCTURED-KV-LINE for: ${text}`)
+  }
+  for (const text of ['code 1234-5678-90', 'order #1234567890']) {
+    assert.ok(inspectNearMisses(text).includes('NM-DIGIT-SEQUENCE'), `expected NM-DIGIT-SEQUENCE for: ${text}`)
+  }
+})
+
+test('v0.5.2: parallel PreToolUse hooks serialize SessionState updates (single recovery attribution, preserved dedup keys, accurate parallel lockdown)', async () => {
+  const home = makeTempHome()
+  try {
+    const botDir = path.join(home, '.orca', 'bots', 'alpha-bot')
+    const cleanFile = path.join(home, 'clean_parallel.md')
+    fs.writeFileSync(cleanFile, '注文ステータス: 完了（変更済）')
+
+    // Part A: 1 denial followed by 3 concurrent clean retries -> recoveryCount === 1 & all 3 dedup keys preserved
+    saveConfig({ hostIntegrationEnabled: true, mode: 'enforce', scope: 'bots-only', autoLockdownThreshold: 5 }, home)
+    const env = { ...process.env, ORCA_BOT_GUARD_HOME: home }
+
+    const deny1 = await spawnHookAsync(
+      process.execPath,
+      [RUNNER, 'hook', '--agent', 'antigravity', '--event', 'PreToolUse'],
+      {
+        conversationId: 'par-rec-1',
+        cwd: botDir,
+        toolCall: { id: 'd0', name: 'run_command', args: { CommandLine: 'orca slack post -c C1 -m "user@acme.co.jp"' } }
+      },
+      env
+    )
+    assert.equal(deny1.decision, 'deny')
+
+    const retryResults = await Promise.all(
+      ['p1', 'p2', 'p3'].map((id) =>
+        spawnHookAsync(
+          process.execPath,
+          [RUNNER, 'hook', '--agent', 'antigravity', '--event', 'PreToolUse'],
+          {
+            conversationId: 'par-rec-1',
+            cwd: botDir,
+            toolCall: { id, name: 'run_command', args: { CommandLine: `orca slack post -c C1 --text-file ${cleanFile}` } }
+          },
+          env
+        )
+      )
+    )
+    for (const r of retryResults) assert.equal(r.decision, 'allow')
+    assert.equal(computeGuardInsights(home).recoveryCount, 1)
+    const recState = loadSessionState('par-rec-1', home)
+    for (const k of ['pre:p1', 'pre:p2', 'pre:p3']) {
+      assert.ok(k in recState.recentEvents, `missing dedup key ${k}: ${JSON.stringify(recState.recentEvents)}`)
+    }
+
+    // Part B: 2 concurrent denials with threshold=2 -> denyCount === 2 & lockedDown === true
+    saveConfig({ hostIntegrationEnabled: true, mode: 'enforce', scope: 'bots-only', autoLockdownThreshold: 2 }, home)
+    const lockResults = await Promise.all(
+      ['l1', 'l2'].map((id) =>
+        spawnHookAsync(
+          process.execPath,
+          [RUNNER, 'hook', '--agent', 'antigravity', '--event', 'PreToolUse'],
+          {
+            conversationId: 'par-lock-1',
+            cwd: botDir,
+            toolCall: { id, name: 'run_command', args: { CommandLine: 'orca slack post -c C1 -m "user@acme.co.jp"' } }
+          },
+          env
+        )
+      )
+    )
+    for (const r of lockResults) assert.equal(r.decision, 'deny')
+    const lockState = loadSessionState('par-lock-1', home)
+    assert.equal(lockState.denyCount, 2)
+    assert.equal(lockState.lockedDown, true)
   } finally {
     fs.rmSync(home, { recursive: true, force: true })
   }

@@ -6,7 +6,10 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub const EMPTY_EMAIL_ALLOWLIST_SENTINEL: &str = "__NONE__";
 
@@ -615,10 +618,74 @@ pub fn save_session_state(session_id: &str, state: &mut SessionState, home_dir: 
     state.recent_events.retain(|_, ts| now.saturating_sub(*ts) < 60_000);
     state.updated_at = now;
     let p = session_file_path(session_id, home_dir);
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = p.with_extension(format!("json.tmp-{}-{}-{}", std::process::id(), now, seq));
     if let Ok(json) = serde_json::to_string(state) {
-        let _ = fs::write(&p, json);
-        chmod_private(&p, 0o600);
+        if fs::write(&tmp, json).is_ok() {
+            chmod_private(&tmp, 0o600);
+            if fs::rename(&tmp, &p).is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = fs::remove_file(&tmp);
+        }
     }
+}
+
+struct LockGuard {
+    path: PathBuf,
+    acquired: bool,
+}
+
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        if self.acquired {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+pub fn update_session_state<R, F>(session_id: &str, home_dir: &Path, f: F) -> (SessionState, R)
+where
+    F: FnOnce(&mut SessionState) -> (bool, R),
+{
+    ensure_guard_dirs(home_dir);
+    let lock_path = session_file_path(session_id, home_dir).with_extension("json.lock");
+    let mut acquired = false;
+    for _ in 0..120 {
+        match OpenOptions::new().write(true).create_new(true).open(&lock_path) {
+            Ok(file) => {
+                chmod_private(&lock_path, 0o600);
+                drop(file);
+                acquired = true;
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let stale = fs::metadata(&lock_path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|mt| SystemTime::now().duration_since(mt).ok())
+                    .map(|age| age > Duration::from_millis(2000))
+                    .unwrap_or(false);
+                if stale {
+                    let _ = fs::remove_file(&lock_path);
+                    continue;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(_) => break,
+        }
+    }
+    let _guard = LockGuard {
+        path: lock_path,
+        acquired,
+    };
+    let mut fresh = load_session_state(session_id, home_dir);
+    let (should_save, val) = f(&mut fresh);
+    if should_save {
+        save_session_state(session_id, &mut fresh, home_dir);
+    }
+    (fresh, val)
 }
 
 pub fn clear_all_lockdowns(home_dir: &Path) -> usize {

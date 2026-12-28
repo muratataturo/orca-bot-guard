@@ -2,6 +2,17 @@
 
 All notable changes to `orca-bot-guard` will be documented in this file.
 
+## [0.5.2] - 2026-12-29
+
+### Fixed
+- **Atomic `SessionState` lockfile & temp-rename serialization (JS & Rust parity)**:
+  - Added exclusive `.lock` file coordination with stale-lock recovery (2s) and atomic temp-file rename in `saveSessionState` / `updateSessionState` (JS) and `save_session_state` / `update_session_state` (Rust).
+  - Prevents parallel `PreToolUse` hook invocations in a single turn from double-consuming `recoveredFromRules`, clobbering `recentEvents` dedup keys, or dropping concurrent `denyCount` increments toward `autoLockdownThreshold`.
+- **`inspectNearMisses` precision tuning (JS & Rust parity)**:
+  - Excluded `YYYY-MM-DD`, `YYYY-MM`, and `YYYYMMDD` calendar dates from `NM-DIGIT-SEQUENCE`.
+  - Stripped URLs prior to `NM-STRUCTURED-KV-LINE` so `https://` inside Markdown links (e.g. `[注文詳細](https://...)`) cannot match as KV separators.
+  - Ignored already-redacted (`[REDACTED:...]`) and masked (`****`, `非公開`, etc.) KV values even when followed by trailing notes, and exempted non-PII operational summary keys (`注文ステータス`, `請求金額`, `アカウント状態`, `order status`, etc.).
+
 ## [0.5.1] - 2026-12-28
 
 ### Fixed

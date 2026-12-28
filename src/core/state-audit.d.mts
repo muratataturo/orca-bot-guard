@@ -114,6 +114,11 @@ export declare function loadConfig(homeDir?: string): GuardConfig
 export declare function saveConfig(partial: Partial<GuardConfig>, homeDir?: string): GuardConfig
 export declare function loadSessionState(sessionId: string, homeDir?: string): SessionState
 export declare function saveSessionState(sessionId: string, state: SessionState, homeDir?: string): SessionState
+export declare function updateSessionState<T = void>(
+  sessionId: string,
+  mutator: (state: SessionState) => { save?: boolean; value?: T } | T,
+  homeDir?: string
+): { state: SessionState; value: T }
 export declare function clearAllLockdowns(homeDir?: string): { cleared: number }
 export declare function appendAudit(entry: Partial<AuditRecord>, homeDir?: string): AuditRecord
 export declare function readRecentAudit(limit?: number, homeDir?: string): AuditRecord[]

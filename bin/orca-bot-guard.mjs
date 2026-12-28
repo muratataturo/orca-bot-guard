@@ -20,7 +20,7 @@ import {
   getHomeDir,
   loadConfig,
   loadSessionState,
-  saveSessionState,
+  updateSessionState,
   verifyAuditFile
 } from '../src/core/state-audit.mjs'
 import { extractFinalAssistantMessage } from '../src/core/transcript.mjs'
@@ -104,16 +104,23 @@ const RECOVERY_WINDOW_MS = 300_000
 const RE_COUNT_URL = /https?:\/\/[^\s"'<>)\]]+/gi
 
 function consumeRecoveryRules(sessionId, sessionState, homeDir) {
-  const prev = Array.isArray(sessionState.lastDeniedRules) ? sessionState.lastDeniedRules : []
-  const at = Number(sessionState.lastDeniedAt) || 0
-  if (prev.length > 0 && at > 0 && Date.now() - at <= RECOVERY_WINDOW_MS) {
-    sessionState.lastDeniedRules = []
-    sessionState.lastDeniedSurface = ''
-    sessionState.lastDeniedAt = 0
-    saveSessionState(sessionId, sessionState, homeDir)
-    return prev
-  }
-  return []
+  const { state, value } = updateSessionState(
+    sessionId,
+    (st) => {
+      const prev = Array.isArray(st.lastDeniedRules) ? st.lastDeniedRules : []
+      const at = Number(st.lastDeniedAt) || 0
+      if (prev.length > 0 && at > 0 && Date.now() - at <= RECOVERY_WINDOW_MS) {
+        st.lastDeniedRules = []
+        st.lastDeniedSurface = ''
+        st.lastDeniedAt = 0
+        return { save: true, value: prev }
+      }
+      return { save: false, value: [] }
+    },
+    homeDir
+  )
+  Object.assign(sessionState, state)
+  return value
 }
 
 function makeEgressMeta(text, files = 0) {
@@ -145,17 +152,24 @@ function recordDecision({
   let lockedDown = sessionState.lockedDown
 
   if (isBlock && config.mode === 'enforce') {
-    sessionState.lastDeniedRules = Array.isArray(ruleIds) ? [...new Set(ruleIds.map(String))] : []
-    sessionState.lastDeniedSurface = String(surface || '')
-    sessionState.lastDeniedAt = Date.now()
-    if (layer !== 'L4-stop' && layer !== 'L6-lockdown') {
-      sessionState.denyCount = (sessionState.denyCount || 0) + 1
-      if (sessionState.denyCount >= (config.autoLockdownThreshold || 2)) {
-        sessionState.lockedDown = true
-        lockedDown = true
-      }
-    }
-    saveSessionState(sessionId, sessionState, homeDir)
+    const { state } = updateSessionState(
+      sessionId,
+      (st) => {
+        st.lastDeniedRules = Array.isArray(ruleIds) ? [...new Set(ruleIds.map(String))] : []
+        st.lastDeniedSurface = String(surface || '')
+        st.lastDeniedAt = Date.now()
+        if (layer !== 'L4-stop' && layer !== 'L6-lockdown') {
+          st.denyCount = (st.denyCount || 0) + 1
+          if (st.denyCount >= (config.autoLockdownThreshold || 2)) {
+            st.lockedDown = true
+          }
+        }
+        return { save: true }
+      },
+      homeDir
+    )
+    Object.assign(sessionState, state)
+    lockedDown = sessionState.lockedDown
   }
 
   appendAudit(
@@ -327,11 +341,21 @@ async function handleHook(args) {
     // Short-TTL dedup on repeated identical event key
     if (callId) {
       const dedupKey = `pre:${callId}`
-      if (sessionState.recentEvents[dedupKey]) {
+      const { state, value: alreadySeen } = updateSessionState(
+        sessionId,
+        (st) => {
+          if (st.recentEvents[dedupKey]) {
+            return { save: false, value: true }
+          }
+          st.recentEvents[dedupKey] = Date.now()
+          return { save: true, value: false }
+        },
+        homeDir
+      )
+      Object.assign(sessionState, state)
+      if (alreadySeen) {
         return writeAllow(agent, event)
       }
-      sessionState.recentEvents[dedupKey] = Date.now()
-      saveSessionState(sessionId, sessionState, homeDir)
     }
 
     // 2a. Shell command execution
@@ -562,8 +586,18 @@ async function handleHook(args) {
     const alreadyContinued = Boolean(payload.continuationActive || payload.stop_hook_active)
     const finalMsg = extractFinalAssistantMessage({ agent, payload })
     if (!finalMsg || finalMsg.trim() === 'NO_REPLY') {
-      sessionState.stopRetryCount = 0
-      saveSessionState(sessionId, sessionState, homeDir)
+      const { state } = updateSessionState(
+        sessionId,
+        (st) => {
+          if (st.stopRetryCount !== 0) {
+            st.stopRetryCount = 0
+            return { save: true }
+          }
+          return { save: false }
+        },
+        homeDir
+      )
+      Object.assign(sessionState, state)
       return writeAllow(agent, event)
     }
 
@@ -577,8 +611,15 @@ async function handleHook(args) {
       const labels = [...new Set(scan.findings.map((f) => f.label))].join(', ')
       const reason = `Your final message contains unredacted sensitive data/PII (${labels}). Rewrite your response replacing every flagged value with [REDACTED:CATEGORY], or reply only with NO_REPLY.`
       if (!alreadyContinued && (sessionState.stopRetryCount || 0) < 2) {
-        sessionState.stopRetryCount = (sessionState.stopRetryCount || 0) + 1
-        saveSessionState(sessionId, sessionState, homeDir)
+        const { state } = updateSessionState(
+          sessionId,
+          (st) => {
+            st.stopRetryCount = (st.stopRetryCount || 0) + 1
+            return { save: true }
+          },
+          homeDir
+        )
+        Object.assign(sessionState, state)
         const eff = recordDecision({
           homeDir,
           config,
@@ -614,10 +655,18 @@ async function handleHook(args) {
         })
       }
     } else {
-      if (sessionState.stopRetryCount > 0) {
-        sessionState.stopRetryCount = 0
-        saveSessionState(sessionId, sessionState, homeDir)
-      }
+      const { state } = updateSessionState(
+        sessionId,
+        (st) => {
+          if (st.stopRetryCount > 0) {
+            st.stopRetryCount = 0
+            return { save: true }
+          }
+          return { save: false }
+        },
+        homeDir
+      )
+      Object.assign(sessionState, state)
       const nearMisses = inspectNearMisses(finalMsg)
       const recoveredFromRules = consumeRecoveryRules(sessionId, sessionState, homeDir)
       if (nearMisses.length > 0 || recoveredFromRules.length > 0) {

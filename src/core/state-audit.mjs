@@ -5,6 +5,8 @@ import path from 'node:path'
 import { scanSecretsAndPII } from './detector.mjs'
 import { loadPolicyStore, validateCustomRule } from './policy.mjs'
 
+const LOCK_SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4))
+
 export const DEFAULT_CONFIG = {
   hostIntegrationEnabled: false,
   mode: 'enforce',
@@ -112,8 +114,64 @@ export function saveSessionState(sessionId, state, homeDir) {
     if (now - Number(ts) < 60_000) pruned[k] = ts
   }
   const next = { ...state, recentEvents: pruned, updatedAt: now }
-  fs.writeFileSync(sessionFilePath(sessionId, homeDir), JSON.stringify(next), { mode: 0o600 })
+  const targetPath = sessionFilePath(sessionId, homeDir)
+  const tmpPath = `${targetPath}.tmp-${process.pid}-${now}-${Math.random().toString(36).slice(2, 8)}`
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(next), { mode: 0o600 })
+    fs.renameSync(tmpPath, targetPath)
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath)
+    } catch {}
+    throw err
+  }
   return next
+}
+
+export function updateSessionState(sessionId, mutator, homeDir) {
+  ensureGuardDirs(homeDir)
+  const lockPath = `${sessionFilePath(sessionId, homeDir)}.lock`
+  let locked = false
+  for (let attempt = 0; attempt < 120; attempt++) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx', 0o600)
+      fs.closeSync(fd)
+      locked = true
+      break
+    } catch (err) {
+      if (err && err.code === 'EEXIST') {
+        try {
+          const stat = fs.statSync(lockPath)
+          if (Date.now() - stat.mtimeMs > 2000) {
+            fs.unlinkSync(lockPath)
+            continue
+          }
+        } catch {
+          continue
+        }
+        Atomics.wait(LOCK_SLEEP_BUF, 0, 0, 2)
+        continue
+      }
+      break
+    }
+  }
+
+  try {
+    const current = loadSessionState(sessionId, homeDir)
+    const outcome = mutator(current)
+    if (outcome && typeof outcome === 'object' && ('save' in outcome || 'value' in outcome)) {
+      const state = outcome.save === false ? current : saveSessionState(sessionId, current, homeDir)
+      return { state, value: outcome.value }
+    }
+    const state = saveSessionState(sessionId, current, homeDir)
+    return { state, value: outcome }
+  } finally {
+    if (locked) {
+      try {
+        fs.unlinkSync(lockPath)
+      } catch {}
+    }
+  }
 }
 
 export function clearAllLockdowns(homeDir) {
