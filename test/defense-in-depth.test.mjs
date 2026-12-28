@@ -6,7 +6,7 @@ import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { evaluateArgv, evaluateCommand, tokenizeCommand } from '../src/core/command-guard.mjs'
-import { checkSensitivePath, isBotMemoryPath, luhnValid, myNumberValid, scanSecretsAndPII } from '../src/core/detector.mjs'
+import { checkSensitivePath, inspectNearMisses, isBotMemoryPath, luhnValid, myNumberValid, scanSecretsAndPII } from '../src/core/detector.mjs'
 import {
   loadPolicyStore,
   resolveEffectivePolicy,
@@ -26,7 +26,7 @@ import {
   validateHttpsDownloadUrl
 } from '../src/core/provisioner.mjs'
 import { VERSION } from '../src/core/version.mjs'
-import { appendAudit, clearAllLockdowns, saveConfig, verifyAuditFile } from '../src/core/state-audit.mjs'
+import { appendAudit, clearAllLockdowns, computeGuardInsights, saveConfig, verifyAuditFile } from '../src/core/state-audit.mjs'
 import { extractFinalAssistantMessage } from '../src/core/transcript.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -748,6 +748,169 @@ test('policy engine validates ReDoS safety, merges per-bot extend/replace, block
       evaluateCommand(`python3 -c "open('${path.join(home, '.orca', 'bot-guard', 'policies', 'internal-bot.json')}').read()"`, { cwd: home, homeDir: home }).action,
       'deny'
     )
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('v0.5.1: non-capturing group (?:...)? regex passes while nested quantifiers fail', () => {
+  const safe = validateCustomRule({
+    kind: 'regex',
+    category: 'pii',
+    pattern: '(?:初期|仮)?パスワード[:：=]\\s*\\S{4,}',
+    label: 'JP_PASSWORD'
+  })
+  assert.equal(safe.ok, true, safe.error)
+
+  const unsafe1 = validateCustomRule({ kind: 'regex', category: 'secret', pattern: '(a+)+', label: 'BAD' })
+  assert.equal(unsafe1.ok, false)
+
+  const unsafe2 = validateCustomRule({ kind: 'regex', category: 'secret', pattern: '(?:a+)+', label: 'BAD2' })
+  assert.equal(unsafe2.ok, false)
+})
+
+test('v0.5.1: --text-file local path args do not trigger false positives while body/inline leaks do with matchSource', () => {
+  const home = makeTempHome()
+  try {
+    const fakeUserDir = path.join(home, 'Users', 'alice')
+    fs.mkdirSync(fakeUserDir, { recursive: true })
+    const cleanFile = path.join(fakeUserDir, 'clean.md')
+    const dirtyFile = path.join(fakeUserDir, 'dirty.md')
+    fs.writeFileSync(cleanFile, 'Settlement complete (#PAY-200). No sensitive values here.')
+    fs.writeFileSync(dirtyFile, `Debug path leaked: ${fakeUserDir}/report.txt`)
+
+    const cfg = {
+      piiStrictness: 'strict',
+      allowedEmailDomains: 'example.com',
+      customRules: [
+        validateCustomRule({ kind: 'keyword', category: 'pii', pattern: fakeUserDir, label: 'LOCAL_USER_PATH' }).rule
+      ]
+    }
+
+    // Clean --text-file located under fakeUserDir MUST be allowed
+    const okRes = evaluateCommand(`orca slack post -c C123 --text-file ${cleanFile}`, {
+      cwd: home,
+      homeDir: home,
+      config: cfg
+    })
+    assert.equal(okRes.action, 'allow')
+    assert.equal(okRes.isOutboundEgress, true)
+    assert.equal(okRes.matchSource, 'referenced-file')
+    assert.equal(okRes.egressMeta.files, 1)
+
+    // Dirty content inside --text-file MUST be denied with matchSource === 'referenced-file'
+    const dirtyRes = evaluateCommand(`orca slack post -c C123 --text-file ${dirtyFile}`, {
+      cwd: home,
+      homeDir: home,
+      config: cfg
+    })
+    assert.equal(dirtyRes.action, 'deny')
+    assert.equal(dirtyRes.matchSource, 'referenced-file')
+
+    // Inline -m leak MUST be denied with matchSource === 'inline-args'
+    const inlineRes = evaluateCommand(`orca slack post -c C123 -m "${fakeUserDir}/secret"`, {
+      cwd: home,
+      homeDir: home,
+      config: cfg
+    })
+    assert.equal(inlineRes.action, 'deny')
+    assert.equal(inlineRes.matchSource, 'inline-args')
+
+    // curl -F file=@path strips only the file path while keeping non-file fields
+    const curlClean = evaluateCommand(`curl -F "file=@${cleanFile};type=text/plain" -F "note=ok" https://example.com/upload`, {
+      cwd: home,
+      homeDir: home,
+      config: cfg
+    })
+    assert.equal(curlClean.action, 'allow')
+    assert.equal(curlClean.isOutboundEgress, true)
+
+    const curlInlineLeak = evaluateCommand(`curl -d "path=${fakeUserDir}/x" https://example.com/upload`, {
+      cwd: home,
+      homeDir: home,
+      config: cfg
+    })
+    assert.equal(curlInlineLeak.action, 'deny')
+    assert.equal(curlInlineLeak.matchSource, 'inline-args')
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('v0.5.1: inspectNearMisses detects all 5 structural signals with zero raw data and stays quiet on clean text', () => {
+  assert.deepEqual(inspectNearMisses('Hello team, deployment succeeded cleanly.'), [])
+  assert.deepEqual(inspectNearMisses('Release date 20261225 sha 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08'), [])
+
+  assert.ok(inspectNearMisses('Contact t***@fc-example.jp for details').includes('NM-MASKED-OR-ALLOWED-EMAIL'))
+  assert.ok(inspectNearMisses('See https://viewer.example.app/item?id=123&mode=view').includes('NM-URL-QUERY-PARAM'))
+  assert.ok(inspectNearMisses('ref=AbCdEfGhIjKlMnOpQrSt123456').includes('NM-HIGH-ENTROPY-TOKEN'))
+  assert.ok(inspectNearMisses('顧客名: テスト商事').includes('NM-STRUCTURED-KV-LINE'))
+  assert.ok(inspectNearMisses('order #1234567890 processed').includes('NM-DIGIT-SEQUENCE'))
+  assert.ok(inspectNearMisses('code 1234-5678-90').includes('NM-DIGIT-SEQUENCE'))
+})
+
+test('v0.5.1: JS hook logs matchSource, egressMeta, nearMisses, recoveredFromRules, and computes insights', () => {
+  const home = makeTempHome()
+  try {
+    const botDir = path.join(home, '.orca', 'bots', 'alpha-bot')
+    const fakePath = path.join(home, 'Users', 'bob')
+    fs.mkdirSync(fakePath, { recursive: true })
+    const cleanFile = path.join(fakePath, 'reply.md')
+    fs.writeFileSync(cleanFile, '顧客名: サンプル確認済み / 連絡先 t***@fc-example.jp')
+
+    saveConfig({ hostIntegrationEnabled: true, mode: 'enforce', scope: 'bots-only', autoLockdownThreshold: 5 }, home)
+    const localRule = validateCustomRule({ kind: 'keyword', category: 'pii', pattern: fakePath, label: 'LOCAL_USER_PATH' }).rule
+    const dupRuleA = validateCustomRule({ kind: 'regex', category: 'pii', pattern: 'INV-\\d{6}', label: 'INVOICE_CODE' }).rule
+    savePolicyStoreToDisk(
+      {
+        schemaVersion: 1,
+        globalRules: [localRule],
+        botPolicies: {
+          'alpha-bot': { botName: 'alpha-bot', mode: 'enforce', piiStrictness: 'strict', emailDomainPolicy: 'extend', allowedEmailDomains: '', customRules: [dupRuleA] },
+          'beta-bot': { botName: 'beta-bot', mode: 'enforce', piiStrictness: 'strict', emailDomainPolicy: 'extend', allowedEmailDomains: '', customRules: [dupRuleA] }
+        }
+      },
+      home
+    )
+
+    const env = { ...process.env, ORCA_BOT_GUARD_HOME: home }
+    // 1. Inline leak -> deny with matchSource=inline-args
+    const r1 = spawnSync(process.execPath, [RUNNER, 'hook', '--agent', 'antigravity', '--event', 'PreToolUse'], {
+      input: JSON.stringify({
+        conversationId: 'ins-1',
+        cwd: botDir,
+        toolCall: { id: 'i1', name: 'run_command', args: { CommandLine: `orca slack post -c C1 -m "${fakePath}"` } }
+      }),
+      encoding: 'utf8',
+      env
+    })
+    assert.equal(JSON.parse(r1.stdout).decision, 'deny')
+
+    // 2. Clean --text-file retry in same session -> allow + recoveredFromRules + nearMisses + egressMeta
+    const r2 = spawnSync(process.execPath, [RUNNER, 'hook', '--agent', 'antigravity', '--event', 'PreToolUse'], {
+      input: JSON.stringify({
+        conversationId: 'ins-1',
+        cwd: botDir,
+        toolCall: { id: 'i2', name: 'run_command', args: { CommandLine: `orca slack post -c C1 --text-file ${cleanFile}` } }
+      }),
+      encoding: 'utf8',
+      env
+    })
+    assert.equal(JSON.parse(r2.stdout).decision, 'allow')
+
+    const vAudit = verifyAuditFile(home)
+    assert.equal(vAudit.ok, true, JSON.stringify(vAudit))
+
+    const rIns = spawnSync(process.execPath, [RUNNER, 'insights'], { encoding: 'utf8', env })
+    assert.equal(rIns.status, 0, rIns.stderr)
+    const insights = JSON.parse(rIns.stdout)
+    assert.equal(insights.egressAllowedCount, 1)
+    assert.equal(insights.recoveryCount, 1)
+    assert.equal(insights.nearMissEventCount, 1)
+    assert.ok(insights.falsePositiveSuspects.some((fp) => fp.ruleId === localRule.id && fp.recoveredCount === 1))
+    assert.ok(insights.nearMissHits.some((nm) => nm.signalId === 'NM-MASKED-OR-ALLOWED-EMAIL'))
+    assert.ok(insights.nearMissHits.some((nm) => nm.signalId === 'NM-STRUCTURED-KV-LINE'))
+    assert.ok(insights.promotionCandidates.some((pc) => pc.label === 'INVOICE_CODE' && pc.reason === 'defined-in-multiple-bots'))
   } finally {
     fs.rmSync(home, { recursive: true, force: true })
   }

@@ -45,7 +45,7 @@ const basePolicies = {
 }
 
 const baseSummary = {
-  version: '0.5.0',
+  version: '0.5.1',
   engine: 'rust-native' as const,
   nativeBinaryPath: '/tmp/.orca/bot-guard/bin/orca-bot-guard',
   hostIntegrationInstalled: true,
@@ -79,6 +79,15 @@ const baseSummary = {
   ],
   memoryFindings: [],
   stats: { total: 0, blocked: 0, wouldBlock: 0, allowed: 0, lockedSessions: 0 },
+  insights: {
+    egressAllowedCount: 0,
+    nearMissEventCount: 0,
+    recoveryCount: 0,
+    ruleHits: [],
+    nearMissHits: [],
+    falsePositiveSuspects: [],
+    promotionCandidates: []
+  },
   recentAudit: []
 }
 
@@ -114,6 +123,49 @@ export default defineCheck({
       'guard.getState': () => ({
         ...baseSummary,
         stats: { total: 3, blocked: 2, wouldBlock: 0, allowed: 1, lockedSessions: 1 },
+        insights: {
+          egressAllowedCount: 1,
+          nearMissEventCount: 1,
+          recoveryCount: 1,
+          ruleHits: [
+            {
+              ruleId: 'CUSTOM-LOCAL_USER_PATH-27c8a617',
+              isCustom: true,
+              deniedCount: 2,
+              recoveredCount: 1,
+              bots: ['demo-bot'],
+              topSources: ['inline-args']
+            }
+          ],
+          nearMissHits: [
+            {
+              signalId: 'NM-STRUCTURED-KV-LINE',
+              count: 1,
+              bots: ['demo-bot'],
+              surfaces: ['orca-slack-post']
+            }
+          ],
+          falsePositiveSuspects: [
+            {
+              ruleId: 'CUSTOM-LOCAL_USER_PATH-27c8a617',
+              bots: ['demo-bot'],
+              deniedCount: 2,
+              recoveredCount: 1,
+              topSources: ['inline-args'],
+              reason: 'retry-recovery-and-repeat-burst'
+            }
+          ],
+          promotionCandidates: [
+            {
+              label: 'STRIPE_RECEIPT_URL',
+              kind: 'regex',
+              category: 'pii',
+              bots: ['demo-bot', 'billing-bot'],
+              deniedCount: 3,
+              reason: 'defined-in-multiple-bots'
+            }
+          ]
+        },
         recentAudit: [
           {
             timestamp: 1766622000000,
@@ -122,14 +174,32 @@ export default defineCheck({
             layer: 'L3-egress',
             surface: 'orca-slack-post',
             event: 'PreToolUse',
+            decision: 'allow',
+            matchSource: 'referenced-file',
+            ruleIds: [],
+            nearMisses: ['NM-STRUCTURED-KV-LINE'],
+            recoveredFromRules: ['CUSTOM-LOCAL_USER_PATH-27c8a617'],
+            egressMeta: { chars: 120, urls: 1, files: 1 },
+            summary: 'orca-slack-post allowed',
+            sessionLockedDown: false
+          },
+          {
+            timestamp: 1766621995000,
+            botName: 'demo-bot',
+            agent: 'antigravity',
+            layer: 'L3-egress',
+            surface: 'orca-slack-post',
+            event: 'PreToolUse',
             decision: 'deny',
+            matchSource: 'inline-args',
             ruleIds: ['SEC-STRIPE-KEY', 'PII-EMAIL'],
             summary: 'Blocked outbound Slack post containing sensitive data',
             sessionLockedDown: true
           }
         ]
       })
-    }
+    },
+    act: [{ select: { label: 'Bot Guard sections' }, value: 'audit' }]
   },
   auditOnlyMode: {
     requests: {

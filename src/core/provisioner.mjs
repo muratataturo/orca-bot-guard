@@ -7,6 +7,7 @@ import path from 'node:path'
 import { scanSecretsAndPII } from './detector.mjs'
 import { loadPolicyStore, resolveEffectivePolicy } from './policy.mjs'
 import {
+  computeGuardInsights,
   ensureGuardDirs,
   getAuditStats,
   getGuardDir,
@@ -904,6 +905,7 @@ export function syncHostEnvironment({ pluginRoot, homeDir, settings } = {}) {
     b.memoryFindings.map((f) => ({ botName: b.name, ...f }))
   )
   const stats = getAuditStats(home)
+  const insights = computeGuardInsights(home, policies)
   const recentAudit = readRecentAudit(40, home)
 
   return {
@@ -921,6 +923,7 @@ export function syncHostEnvironment({ pluginRoot, homeDir, settings } = {}) {
     bots,
     memoryFindings,
     stats,
+    insights,
     recentAudit,
     syncedAt: Date.now()
   }
@@ -935,6 +938,7 @@ export function getHostSummary(homeDir) {
     b.memoryFindings.map((f) => ({ botName: b.name, ...f }))
   )
   const stats = getAuditStats(home)
+  const insights = computeGuardInsights(home, policies)
   const recentAudit = readRecentAudit(40, home)
   const nativePath = getNativeBinaryPath(home)
   const nativeVer = checkNativeBinaryVersion(nativePath)
@@ -972,6 +976,7 @@ export function getHostSummary(homeDir) {
     bots,
     memoryFindings,
     stats,
+    insights,
     recentAudit,
     checkedAt: Date.now()
   }

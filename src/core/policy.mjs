@@ -63,7 +63,9 @@ export function validateCustomRule(input) {
       return { ok: false, error: 'Lookarounds (?=, ?!, ?<=, ?<!) are not allowed for linear-time safety.' }
     }
     // Reject nested quantifiers / star-height > 1 (ReDoS guard in V8)
-    if (/\([^()]*[+*?{][^()]*\)\s*(?:[+*?]|\{\d)/.test(pattern)) {
+    // Strip non-capturing group markers `(?:` -> `(` before checking so safe `(?:a|b)?` passes
+    const nestedCheck = pattern.replaceAll('(?:', '(')
+    if (/\([^()]*[+*?{][^()]*\)\s*(?:[+*?]|\{\d)/.test(nestedCheck)) {
       return { ok: false, error: 'Nested quantifiers (e.g. (a+)+) are not allowed due to ReDoS risk.' }
     }
     try {

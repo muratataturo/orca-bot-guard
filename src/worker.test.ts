@@ -590,4 +590,51 @@ describe('orca-bot-guard worker', () => {
       await w2.deactivate()
     }
   })
+
+  test('v0.5.1: worker tracks allowed egress near-misses, retry recovery, and insights in In-App mode', async () => {
+    const home = makeTempHome()
+    process.env.ORCA_BOT_GUARD_HOME = home
+    const alphaDir = path.join(home, '.orca', 'bots', 'alpha-bot')
+    const host = mockHost({
+      capabilities: ['workspace:read', 'notifications:show', 'storage:own', 'settings:own'],
+      settings: { enableHostIntegration: false, mode: 'enforce', scope: 'bots-only' },
+      results: {
+        'workspace.list': {
+          workspaces: [{ id: 'ws-alpha', kind: 'folder', name: 'alpha-bot', path: alphaDir, branch: null, hostId: 'local' }],
+          truncated: false
+        },
+        'terminal.list': () => ({ terminals: [], truncated: false })
+      }
+    })
+    const w = await mountWorker(worker, { host, commands: ALL_COMMANDS, hooks: ALL_HOOKS })
+    try {
+      await new Promise((r) => setTimeout(r, 30))
+      const denyRes = await w.hooks.fire('agent.tool.before', {
+        agent: 'claude',
+        workspaceId: 'ws-alpha',
+        tool: 'mcp__slack__post_message',
+        input: { text: 'raw@customer.co.jp' }
+      })
+      assert(denyRes.kind === 'deny', `expected deny, got ${denyRes.kind}`)
+
+      const allowRes = await w.hooks.fire('agent.tool.before', {
+        agent: 'claude',
+        workspaceId: 'ws-alpha',
+        tool: 'mcp__slack__post_message',
+        input: { text: '顧客名: マスク済み t***@fc-example.jp' }
+      })
+      assert(allowRes.kind === 'continue', `expected continue, got ${allowRes.kind}`)
+
+      const state = await w.request('guard.getState')
+      assert(state.insights.egressAllowedCount === 1, `expected egressAllowedCount=1, got ${JSON.stringify(state.insights)}`)
+      assert(state.insights.recoveryCount === 1, `expected recoveryCount=1, got ${JSON.stringify(state.insights)}`)
+      assert(state.insights.nearMissEventCount === 1, `expected nearMissEventCount=1, got ${JSON.stringify(state.insights)}`)
+      assert(
+        state.insights.falsePositiveSuspects.some((fp) => fp.ruleId === 'PII-EMAIL'),
+        `expected PII-EMAIL in falsePositiveSuspects, got ${JSON.stringify(state.insights.falsePositiveSuspects)}`
+      )
+    } finally {
+      await w.deactivate()
+    }
+  })
 })

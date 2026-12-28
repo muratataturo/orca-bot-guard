@@ -1,4 +1,4 @@
-import type { AuditRecord, AuditStats, GuardConfig } from './state-audit.mjs'
+import type { AuditRecord, AuditStats, GuardConfig, GuardInsights } from './state-audit.mjs'
 import type { PolicyStore } from './policy.mjs'
 
 export interface BotContext {
@@ -53,6 +53,7 @@ export interface HostSummary {
   bots: BotInfo[]
   memoryFindings: Array<MemoryFinding & { botName: string }>
   stats: AuditStats
+  insights: GuardInsights
   recentAudit: AuditRecord[]
   syncedAt?: number
   checkedAt?: number

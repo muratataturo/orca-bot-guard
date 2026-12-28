@@ -859,4 +859,80 @@ export function isBotMemoryPath(targetPath, homeDir = os.homedir()) {
   return false
 }
 
+const RE_NM_URL = /https?:\/\/[^\s"'<>)\]]+/gi
+const RE_NM_URL_QUERY = /https?:\/\/[^\s"'<>)\]]+\?[^\s"'<>)\]]+=[^\s"'<>)\]]+/i
+const RE_NM_TOKEN = /[A-Za-z0-9_-]{24,}/g
+const RE_NM_KV_LINE = /(?:顧客|購入者|申込者|契約者|請求|注文|口座|名義|氏名|連絡先|アカウント|会員|番号|パスワード|トークン|シークレット|\b(?:customer|account|billing|invoice|order|client|member|user_id|account_id|secret|token|key|pass)\b)[^\r\n:：=]{0,16}[:：=][ \t　]*[^\s\r\n]{2,}/i
+const RE_NM_DIGITS = /\d{3,6}(?:-\d{2,6}){1,3}|\d{8,19}/g
+const RE_NM_DATE8 = /^20\d{6}$/
+const RE_NM_ADJ = /[A-Za-z0-9_.-]/
+
+function isHighEntropyToken(tok) {
+  let upper = 0
+  let lower = 0
+  let digits = 0
+  const distinct = new Set()
+  for (let i = 0; i < tok.length; i++) {
+    const code = tok.charCodeAt(i)
+    distinct.add(code)
+    if (code >= 0x41 && code <= 0x5a) upper++
+    else if (code >= 0x61 && code <= 0x7a) lower++
+    else if (code >= 0x30 && code <= 0x39) digits++
+  }
+  return upper >= 2 && lower >= 2 && digits >= 2 && distinct.size >= 10
+}
+
+export function inspectNearMisses(rawText) {
+  const cleaned = stripBenignTokens(String(rawText ?? ''))
+  if (!cleaned) return []
+  const signals = []
+
+  // 1. Masked or allowed-domain email passed through
+  if (new RegExp(RE_EMAIL.source, 'i').test(cleaned)) {
+    signals.push('NM-MASKED-OR-ALLOWED-EMAIL')
+  }
+
+  // 2. URL containing query parameters
+  if (RE_NM_URL_QUERY.test(cleaned)) {
+    signals.push('NM-URL-QUERY-PARAM')
+  }
+
+  const noUrls = cleaned.replace(RE_NM_URL, ' ')
+
+  // 3. High-entropy standalone token (>=24 chars, mixed case + digits, >=10 distinct ASCII)
+  {
+    const re = new RegExp(RE_NM_TOKEN.source, 'g')
+    let m
+    while ((m = re.exec(noUrls)) !== null) {
+      if (isHighEntropyToken(m[0])) {
+        signals.push('NM-HIGH-ENTROPY-TOKEN')
+        break
+      }
+    }
+  }
+
+  // 4. Structured key-value line mentioning customer/account/billing/auth terms
+  if (RE_NM_KV_LINE.test(cleaned)) {
+    signals.push('NM-STRUCTURED-KV-LINE')
+  }
+
+  // 5. Standalone digit sequence (excluding 8-digit YYYYMMDD dates starting with 20)
+  {
+    const re = new RegExp(RE_NM_DIGITS.source, 'g')
+    let m
+    while ((m = re.exec(noUrls)) !== null) {
+      const val = m[0]
+      if (RE_NM_DATE8.test(val)) continue
+      const start = m.index
+      const end = start + val.length
+      if (start > 0 && RE_NM_ADJ.test(noUrls[start - 1])) continue
+      if (end < noUrls.length && RE_NM_ADJ.test(noUrls[end])) continue
+      signals.push('NM-DIGIT-SEQUENCE')
+      break
+    }
+  }
+
+  return signals
+}
+
 export { DEFAULT_ALLOWED_EMAIL_DOMAINS, luhnValid, myNumberValid, shortHash }

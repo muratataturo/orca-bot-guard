@@ -6,7 +6,7 @@ function assert(cond: unknown, msg: string): void {
 }
 
 const sampleSummary = {
-  version: '0.5.0',
+  version: '0.5.1',
   engine: 'rust-native' as const,
   nativeBinaryPath: '/tmp/.orca/bot-guard/bin/orca-bot-guard',
   hostIntegrationInstalled: true,
@@ -57,6 +57,49 @@ const sampleSummary = {
   ],
   memoryFindings: [],
   stats: { total: 4, blocked: 2, wouldBlock: 0, allowed: 2, lockedSessions: 0 },
+  insights: {
+    egressAllowedCount: 1,
+    nearMissEventCount: 1,
+    recoveryCount: 1,
+    ruleHits: [
+      {
+        ruleId: 'SEC-STRIPE-KEY',
+        isCustom: false,
+        deniedCount: 2,
+        recoveredCount: 1,
+        bots: ['murata-lukeos'],
+        topSources: ['inline-args']
+      }
+    ],
+    nearMissHits: [
+      {
+        signalId: 'NM-STRUCTURED-KV-LINE',
+        count: 1,
+        bots: ['murata-lukeos'],
+        surfaces: ['orca-slack-post']
+      }
+    ],
+    falsePositiveSuspects: [
+      {
+        ruleId: 'SEC-STRIPE-KEY',
+        bots: ['murata-lukeos'],
+        deniedCount: 2,
+        recoveredCount: 1,
+        topSources: ['inline-args'],
+        reason: 'retry-recovery'
+      }
+    ],
+    promotionCandidates: [
+      {
+        label: 'STRIPE_RECEIPT_URL',
+        kind: 'regex',
+        category: 'pii',
+        bots: ['murata-lukeos', 'billing-bot'],
+        deniedCount: 3,
+        reason: 'defined-in-multiple-bots'
+      }
+    ]
+  },
   recentAudit: [
     {
       timestamp: 1766622000000,
@@ -66,6 +109,7 @@ const sampleSummary = {
       surface: 'orca-slack-post',
       event: 'PreToolUse',
       decision: 'deny',
+      matchSource: 'inline-args',
       ruleIds: ['SEC-STRIPE-KEY'],
       summary: 'Blocked outbound Slack post',
       sessionLockedDown: false
@@ -181,6 +225,10 @@ describe('orca-bot-guard panel', () => {
     const p = await mount(panel, { host })
     await p.select({ label: 'Bot Guard sections' }, 'audit')
     assert(p.errors.length === 0, `audit tab errors: ${JSON.stringify(p.errors)}`)
+    assert(p.warnings.length === 0, `audit tab warnings: ${JSON.stringify(p.warnings)}`)
+    const auditText = p.summary().join('\n')
+    assert(auditText.includes('Audit & Insights'), `expected Audit & Insights tab selected: ${auditText}`)
+    assert(auditText.includes('Recent DLP and PII audit events'), `expected audit table in audit tab: ${auditText}`)
 
     await p.select({ label: 'Bot Guard sections' }, 'scanner')
     await p.select({ label: 'Simulate as Bot' }, 'murata-lukeos')

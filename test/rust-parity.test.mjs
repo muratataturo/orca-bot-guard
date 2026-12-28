@@ -5,10 +5,10 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { scanSecretsAndPII } from '../src/core/detector.mjs'
+import { inspectNearMisses, scanSecretsAndPII } from '../src/core/detector.mjs'
 import { loadPolicyStore, resolveEffectivePolicy, savePolicyStoreToDisk, validateCustomRule } from '../src/core/policy.mjs'
 import { listOrcaBots, syncHostEnvironment } from '../src/core/provisioner.mjs'
-import { saveConfig } from '../src/core/state-audit.mjs'
+import { computeGuardInsights, saveConfig, verifyAuditFile } from '../src/core/state-audit.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, '..')
@@ -383,6 +383,87 @@ test('JS and Rust engines have exact parity on multi-bot policies, extend/replac
       const rsRules = [...new Set(rs.findings.map((f) => f.ruleId))].sort()
       assert.deepEqual(rsRules, jsRules, `${c.bot}/${c.text}: ruleIds mismatch`)
     }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('v0.5.1 JS and Rust parity: --text-file local path fix, near-misses, recovery tracking, and insights CLI', { skip: !hasRustBin }, () => {
+  const home = makeTempHome()
+  try {
+    const botDir = path.join(home, '.orca', 'bots', 'rust-bot')
+    const fakeUserDir = path.join(home, 'Users', 'alice')
+    fs.mkdirSync(fakeUserDir, { recursive: true })
+    const cleanFile = path.join(fakeUserDir, 'clean.md')
+    const dirtyFile = path.join(fakeUserDir, 'dirty.md')
+    const cleanBody = '顧客名: サンプル / 連絡先 t***@fc-example.jp / 詳細 https://example.org/item?ref=99'
+    fs.writeFileSync(cleanFile, cleanBody)
+    fs.writeFileSync(dirtyFile, `leaked ${fakeUserDir}/private.txt`)
+
+    // Confirm JS inspectNearMisses matches Rust PreToolUse nearMisses
+    const expectedNear = inspectNearMisses(cleanBody)
+    assert.ok(expectedNear.includes('NM-MASKED-OR-ALLOWED-EMAIL'))
+    assert.ok(expectedNear.includes('NM-URL-QUERY-PARAM'))
+    assert.ok(expectedNear.includes('NM-STRUCTURED-KV-LINE'))
+
+    saveConfig({ hostIntegrationEnabled: true, mode: 'enforce', scope: 'bots-only', autoLockdownThreshold: 5 }, home)
+    const localRule = validateCustomRule({ kind: 'keyword', category: 'pii', pattern: fakeUserDir, label: 'LOCAL_USER_PATH' }).rule
+    const jpRule = validateCustomRule({ kind: 'regex', category: 'pii', pattern: '(?:初期|仮)?パスワード[:：=]\\s*\\S{4,}', label: 'JP_PASSWORD' }).rule
+    savePolicyStoreToDisk(
+      {
+        schemaVersion: 1,
+        globalRules: [localRule],
+        botPolicies: {
+          'rust-bot': { botName: 'rust-bot', mode: 'enforce', piiStrictness: 'strict', emailDomainPolicy: 'extend', allowedEmailDomains: '', customRules: [jpRule] },
+          'other-bot': { botName: 'other-bot', mode: 'enforce', piiStrictness: 'strict', emailDomainPolicy: 'extend', allowedEmailDomains: '', customRules: [jpRule] }
+        }
+      },
+      home
+    )
+
+    // 1. Inline leak -> deny (matchSource=inline-args)
+    const denyInline = runRustHook(home, 'antigravity', 'PreToolUse', {
+      conversationId: 'r-obs-1',
+      cwd: botDir,
+      toolCall: { id: 'ro1', name: 'run_command', args: { CommandLine: `orca slack post -c C1 -m "${fakeUserDir}/x"` } }
+    })
+    assert.equal(denyInline.decision, 'deny')
+
+    // 2. Dirty --text-file -> deny (matchSource=referenced-file)
+    const denyFile = runRustHook(home, 'antigravity', 'PreToolUse', {
+      conversationId: 'r-obs-1',
+      cwd: botDir,
+      toolCall: { id: 'ro2', name: 'run_command', args: { CommandLine: `orca slack post -c C1 --text-file ${dirtyFile}` } }
+    })
+    assert.equal(denyFile.decision, 'deny')
+
+    // 3. Clean --text-file under fakeUserDir -> allow + recovery + nearMisses + egressMeta
+    const allowFile = runRustHook(home, 'antigravity', 'PreToolUse', {
+      conversationId: 'r-obs-1',
+      cwd: botDir,
+      toolCall: { id: 'ro3', name: 'run_command', args: { CommandLine: `orca slack post -c C1 --text-file ${cleanFile}` } }
+    })
+    assert.equal(allowFile.decision, 'allow')
+
+    // 4. Non-capturing group (?:初期|仮)? regex actually accepted and enforced by Rust
+    const jpScan = runRust(['scan-text', '--bot', 'rust-bot'], { input: '仮パスワード: abcd1234', home })
+    assert.equal(jpScan.status, 0)
+    assert.equal(JSON.parse(jpScan.stdout).hasPII, true)
+
+    // 5. Verify audit log has zero raw leaks
+    assert.equal(verifyAuditFile(home).ok, true)
+
+    // 6. JS vs Rust insights exact parity
+    const jsIns = computeGuardInsights(home)
+    const rustInsRes = runRust(['insights'], { home })
+    assert.equal(rustInsRes.status, 0, rustInsRes.stderr)
+    const rustIns = JSON.parse(rustInsRes.stdout)
+    assert.deepEqual(rustIns, jsIns)
+    assert.equal(rustIns.egressAllowedCount, 1)
+    assert.equal(rustIns.recoveryCount, 1)
+    assert.equal(rustIns.nearMissEventCount, 1)
+    assert.ok(rustIns.falsePositiveSuspects.some((fp) => fp.ruleId === localRule.id))
+    assert.ok(rustIns.promotionCandidates.some((pc) => pc.label === 'JP_PASSWORD' && pc.reason === 'defined-in-multiple-bots'))
   } finally {
     fs.rmSync(home, { recursive: true, force: true })
   }

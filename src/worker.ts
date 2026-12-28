@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url'
 import type { OrcaWorkerApi } from 'orca/worker'
 import './protocol.ts'
 import { evaluateCommand } from './core/command-guard.mjs'
-import { checkSensitivePath, isBotMemoryPath, scanSecretsAndPII } from './core/detector.mjs'
+import { checkSensitivePath, inspectNearMisses, isBotMemoryPath, scanSecretsAndPII } from './core/detector.mjs'
 import {
   downloadReleaseBinaryIfMissing,
   getHostSummary,
@@ -29,12 +29,14 @@ import {
 import {
   appendAudit,
   clearAllLockdowns,
+  computeGuardInsights,
   getAuditPath,
   getGuardDir,
   getHomeDir,
   loadConfig,
   saveConfig,
   type AuditRecord,
+  type EgressMeta,
   type GuardConfig
 } from './core/state-audit.mjs'
 
@@ -44,6 +46,8 @@ const STORAGE_AUDIT_KEY = 'worker-audit-events'
 const STORAGE_POLICIES_KEY = 'guard-policies-v1'
 const MAX_STORAGE_AUDIT = 40
 const NOTIFICATION_COOLDOWN_MS = 30_000
+const RECOVERY_WINDOW_MS = 300_000
+const RE_COUNT_URL = /https?:\/\/[^\s"'<>)\]]+/gi
 const IMPORTANT_NOTIFY_LAYERS = new Set(['L3-egress', 'L3-egress-file', 'L4-stop', 'L6-lockdown'])
 
 interface WorkspaceRow {
@@ -62,9 +66,28 @@ let cachedConfig: GuardConfig = loadConfig()
 let cachedPolicies: PolicyStore = createEmptyPolicyStore()
 let cachedDownloadOptIn = false
 let inMemoryAudit: AuditRecord[] = []
+let inMemoryLastDenied = new Map<string, { rules: string[]; at: number }>()
 let lastNotifyAt = new Map<string, number>()
 let lastAuditFileSize = 0
+let lastKnownMemAlerts = -1
+let lastKnownBlocked = -1
 let currentOrca: OrcaWorkerApi | null = null
+
+function consumeWorkerRecovery(botName: string): string[] {
+  const key = botName || 'agent'
+  const prev = inMemoryLastDenied.get(key)
+  if (prev && prev.rules.length > 0 && Date.now() - prev.at <= RECOVERY_WINDOW_MS) {
+    inMemoryLastDenied.delete(key)
+    return prev.rules
+  }
+  return []
+}
+
+function makeWorkerEgressMeta(text: string, files = 0): EgressMeta {
+  const s = String(text || '')
+  const m = s.match(RE_COUNT_URL)
+  return { chars: Array.from(s).length, urls: m ? m.length : 0, files }
+}
 
 function isWslPath(p: string): boolean {
   const low = p.toLowerCase()
@@ -295,7 +318,11 @@ function buildEffectiveSummary(homeDir: string): HostSummary {
           allowed: inMemoryAudit.filter((r) => r.decision === 'allow' && !r.wouldDecision).length,
           lockedSessions: 0
         }
-  return { ...base, config, policies, recentAudit, stats }
+  const insights =
+    base.stats.total > 0
+      ? base.insights
+      : computeGuardInsights(homeDir, policies, inMemoryAudit)
+  return { ...base, config, policies, recentAudit, stats, insights }
 }
 
 function updateStatusBar(orca: OrcaWorkerApi, summary: HostSummary): void {
@@ -343,7 +370,11 @@ function recordWorkerDecision(
     surface: string
     event: string
     decision: string
+    matchSource?: string
     ruleIds: string[]
+    nearMisses?: string[]
+    recoveredFromRules?: string[]
+    egressMeta?: EgressMeta
     summary: string
     effectiveMode?: 'enforce' | 'audit-only'
   }
@@ -356,6 +387,9 @@ function recordWorkerDecision(
     checkInjection: false,
     allowedEmailDomains: cachedConfig.allowedEmailDomains
   }).redactedText
+  const uniqRules = [...new Set(entry.ruleIds.map(String).filter(Boolean))]
+  const nearMisses = entry.nearMisses ? [...new Set(entry.nearMisses.map(String).filter(Boolean))] : []
+  const recovered = entry.recoveredFromRules ? [...new Set(entry.recoveredFromRules.map(String).filter(Boolean))] : []
   const record: AuditRecord = {
     timestamp: Date.now(),
     botName: entry.botName,
@@ -365,9 +399,17 @@ function recordWorkerDecision(
     event: entry.event,
     decision: isBlock && effMode === 'audit-only' ? 'allow' : entry.decision,
     ...(isBlock && effMode === 'audit-only' ? { wouldDecision: entry.decision } : {}),
-    ruleIds: [...new Set(entry.ruleIds.map(String))],
+    ...(entry.matchSource ? { matchSource: entry.matchSource } : {}),
+    ruleIds: uniqRules,
+    ...(nearMisses.length > 0 ? { nearMisses } : {}),
+    ...(recovered.length > 0 ? { recoveredFromRules: recovered } : {}),
+    ...(entry.egressMeta ? { egressMeta: entry.egressMeta } : {}),
     summary: scrubbedSummary,
     sessionLockedDown: false
+  }
+
+  if (isBlock && effMode === 'enforce') {
+    inMemoryLastDenied.set(entry.botName || 'agent', { rules: uniqRules, at: Date.now() })
   }
 
   // Only write to ~/.orca/bot-guard/audit.jsonl when user opted into host integration
@@ -413,8 +455,25 @@ function startBotWatcher(orca: OrcaWorkerApi): void {
   reconcileTimer = setInterval(() => {
     if (currentOrca) {
       if (cachedConfig.hostIntegrationEnabled) {
+        // Hot-reload disk config & policies so CLI edits reflect without manual plugin restart
+        const diskCfg = loadConfig(homeDir)
+        cachedConfig = {
+          ...diskCfg,
+          hostIntegrationEnabled: cachedConfig.hostIntegrationEnabled,
+          desktopNotifications: cachedConfig.desktopNotifications
+        }
+        cachedPolicies = loadPolicyStore(homeDir)
         reconcileNewBots(currentOrca)
         checkNewExternalAuditEvents(currentOrca)
+        const nextSummary = buildEffectiveSummary(homeDir)
+        if (
+          nextSummary.memoryFindings.length !== lastKnownMemAlerts ||
+          nextSummary.stats.blocked !== lastKnownBlocked
+        ) {
+          lastKnownMemAlerts = nextSummary.memoryFindings.length
+          lastKnownBlocked = nextSummary.stats.blocked
+          broadcastState(currentOrca, nextSummary)
+        }
       }
       void refreshWorkspaceCache(currentOrca)
     }
@@ -546,6 +605,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         surface: res.surface,
         event: 'terminal.send',
         decision: 'deny',
+        matchSource: res.matchSource,
         ruleIds: res.ruleIds,
         summary: eff.mode === 'audit-only' ? `[audit-only] ${res.reason}` : res.reason,
         effectiveMode: eff.mode
@@ -585,6 +645,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         surface: 'agent.prompt.before',
         event: 'agent.prompt.before',
         decision: 'deny',
+        matchSource: 'prompt',
         ruleIds: scan.findings.map((f) => f.ruleId),
         summary: reason,
         effectiveMode: eff.mode
@@ -632,6 +693,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           surface: res.surface,
           event: 'agent.tool.before',
           decision: 'deny',
+          matchSource: res.matchSource,
           ruleIds: res.ruleIds,
           summary: res.reason,
           effectiveMode: eff.mode
@@ -639,6 +701,22 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (eff.mode === 'enforce') {
           return { deny: `[Orca Bot Guard] ${res.reason}` }
         }
+      } else if (res.isOutboundEgress) {
+        const recoveredFromRules = consumeWorkerRecovery(botName || event.agent || 'agent')
+        recordWorkerDecision(orca, {
+          botName: botName || event.agent || 'agent',
+          layer: res.layer,
+          surface: res.surface,
+          event: 'agent.tool.before',
+          decision: 'allow',
+          matchSource: res.matchSource,
+          ruleIds: [],
+          nearMisses: res.nearMisses,
+          recoveredFromRules,
+          egressMeta: res.egressMeta,
+          summary: `${res.surface} allowed`,
+          effectiveMode: eff.mode
+        })
       }
       return next(event)
     }
@@ -653,6 +731,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           surface: `tool-${toolLow}`,
           event: 'agent.tool.before',
           decision: 'deny',
+          matchSource: 'sensitive-path',
           ruleIds: [check.ruleId || 'PATH-CREDENTIAL-FILE'],
           summary: reason,
           effectiveMode: eff.mode
@@ -678,6 +757,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             surface: 'bot-memory',
             event: 'agent.tool.before',
             decision: 'deny',
+            matchSource: 'bot-memory-write',
             ruleIds: scan.findings.map((f) => f.ruleId),
             summary: reason,
             effectiveMode: eff.mode
@@ -709,6 +789,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             surface: `tool-${toolLow}`,
             event: 'agent.tool.before',
             decision: 'deny',
+            matchSource: 'tool-url-query',
             ruleIds: scan.findings.map((f) => f.ruleId),
             summary: reason,
             effectiveMode: eff.mode
@@ -716,6 +797,22 @@ export default function activate(orca: OrcaWorkerApi): void {
           if (eff.mode === 'enforce') {
             return { deny: `[Orca Bot Guard] ${reason}` }
           }
+        } else {
+          const recoveredFromRules = consumeWorkerRecovery(botName || event.agent || 'agent')
+          recordWorkerDecision(orca, {
+            botName: botName || event.agent || 'agent',
+            layer: 'L3-egress',
+            surface: `tool-${toolLow}`,
+            event: 'agent.tool.before',
+            decision: 'allow',
+            matchSource: 'tool-url-query',
+            ruleIds: [],
+            nearMisses: inspectNearMisses(target),
+            recoveredFromRules,
+            egressMeta: makeWorkerEgressMeta(target, 0),
+            summary: `tool-${toolLow} allowed`,
+            effectiveMode: eff.mode
+          })
         }
       }
       return next(event)
@@ -739,6 +836,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           surface: 'mcp',
           event: 'agent.tool.before',
           decision: 'deny',
+          matchSource: 'mcp-args',
           ruleIds: scan.findings.map((f) => f.ruleId),
           summary: reason,
           effectiveMode: eff.mode
@@ -746,6 +844,22 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (eff.mode === 'enforce') {
           return { deny: `[Orca Bot Guard] ${reason}` }
         }
+      } else {
+        const recoveredFromRules = consumeWorkerRecovery(botName || event.agent || 'agent')
+        recordWorkerDecision(orca, {
+          botName: botName || event.agent || 'agent',
+          layer: 'L3-egress',
+          surface: 'mcp',
+          event: 'agent.tool.before',
+          decision: 'allow',
+          matchSource: 'mcp-args',
+          ruleIds: [],
+          nearMisses: inspectNearMisses(serialized),
+          recoveredFromRules,
+          egressMeta: makeWorkerEgressMeta(serialized, 0),
+          summary: 'mcp allowed',
+          effectiveMode: eff.mode
+        })
       }
     }
 
@@ -805,6 +919,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         surface: 'editor.save.before',
         event: 'editor.save.before',
         decision: 'deny',
+        matchSource: 'bot-memory-write',
         ruleIds: scan.findings.map((f) => f.ruleId),
         summary: reason,
         effectiveMode: eff.mode
@@ -1071,5 +1186,8 @@ export default function activate(orca: OrcaWorkerApi): void {
 export function deactivate(): void {
   stopBotWatcher()
   lastNotifyAt.clear()
+  inMemoryLastDenied.clear()
+  lastKnownMemAlerts = -1
+  lastKnownBlocked = -1
   currentOrca = null
 }

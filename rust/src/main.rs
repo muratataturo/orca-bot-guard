@@ -5,15 +5,15 @@ mod state_audit;
 mod transcript;
 
 use command_guard::{evaluate_argv, evaluate_command};
-use detector::{check_sensitive_path, is_bot_memory_path, scan_secrets_and_pii};
+use detector::{check_sensitive_path, inspect_near_misses, is_bot_memory_path, scan_secrets_and_pii};
 use provisioner::{
     list_orca_bots, provision_bot_folder, resolve_bot_context, uninstall_host_integration, VERSION,
 };
 use serde_json::{json, Value};
 use state_audit::{
-    append_audit, clear_all_lockdowns, get_audit_stats, get_guard_dir, get_home_dir, load_config,
-    load_effective_bot_policy, load_session_state, now_ms, save_session_state, verify_audit_file,
-    GuardConfig, SessionState,
+    append_audit, clear_all_lockdowns, compute_guard_insights, get_audit_stats, get_guard_dir,
+    get_home_dir, load_config, load_effective_bot_policy, load_session_state, now_ms,
+    save_session_state, verify_audit_file, EgressMeta, GuardConfig, SessionState,
 };
 use std::io::{self, Read};
 use std::path::Path;
@@ -95,6 +95,32 @@ fn write_deny(agent: &str, event: &str, reason: &str) {
     }
 }
 
+const RECOVERY_WINDOW_MS: u64 = 300_000;
+
+fn consume_recovery_rules(session_id: &str, session_state: &mut SessionState, home_dir: &Path) -> Vec<String> {
+    let now = now_ms();
+    if !session_state.last_denied_rules.is_empty()
+        && session_state.last_denied_at > 0
+        && now.saturating_sub(session_state.last_denied_at) <= RECOVERY_WINDOW_MS
+    {
+        let prev = std::mem::take(&mut session_state.last_denied_rules);
+        session_state.last_denied_surface.clear();
+        session_state.last_denied_at = 0;
+        save_session_state(session_id, session_state, home_dir);
+        return prev;
+    }
+    Vec::new()
+}
+
+fn make_egress_meta(text: &str, files: usize) -> EgressMeta {
+    let re = regex::Regex::new(r#"(?i)https?://[^\s"'<>)\]]+"#).unwrap();
+    EgressMeta {
+        chars: text.chars().count(),
+        urls: re.find_iter(text).count(),
+        files,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record_decision(
     home_dir: &Path,
@@ -107,7 +133,11 @@ fn record_decision(
     surface: &str,
     event: &str,
     action: &str,
+    match_source: Option<&str>,
     rule_ids: &[String],
+    near_misses: &[String],
+    recovered_from_rules: &[String],
+    egress_meta: Option<EgressMeta>,
     reason: &str,
 ) -> String {
     let is_block = action == "deny" || action == "block";
@@ -117,11 +147,22 @@ fn record_decision(
         action
     };
     let mut locked = session_state.locked_down;
-    if is_block && cfg.mode == "enforce" && layer != "L4-stop" && layer != "L6-lockdown" {
-        session_state.deny_count = session_state.deny_count.saturating_add(1);
-        if session_state.deny_count >= cfg.auto_lockdown_threshold {
-            session_state.locked_down = true;
-            locked = true;
+    if is_block && cfg.mode == "enforce" {
+        let mut uniq: Vec<String> = Vec::new();
+        for r in rule_ids {
+            if !uniq.contains(r) {
+                uniq.push(r.clone());
+            }
+        }
+        session_state.last_denied_rules = uniq;
+        session_state.last_denied_surface = surface.to_string();
+        session_state.last_denied_at = now_ms();
+        if layer != "L4-stop" && layer != "L6-lockdown" {
+            session_state.deny_count = session_state.deny_count.saturating_add(1);
+            if session_state.deny_count >= cfg.auto_lockdown_threshold {
+                session_state.locked_down = true;
+                locked = true;
+            }
         }
         save_session_state(session_id, session_state, home_dir);
     }
@@ -139,7 +180,11 @@ fn record_decision(
         event,
         effective,
         would,
+        match_source,
         rule_ids,
+        near_misses,
+        recovered_from_rules,
+        egress_meta,
         reason,
         locked,
     );
@@ -353,7 +398,11 @@ fn handle_hook(args: &[String]) {
                     "prompt",
                     event,
                     "deny",
+                    Some("prompt"),
                     &rule_ids,
+                    &[],
+                    &[],
+                    None,
                     &reason,
                 );
                 if eff == "deny" {
@@ -422,13 +471,37 @@ fn handle_hook(args: &[String]) {
                     &res.surface,
                     event,
                     "deny",
+                    res.match_source.as_deref(),
                     &res.rule_ids,
+                    &[],
+                    &[],
+                    None,
                     &res.reason,
                 );
                 if eff == "deny" {
                     write_deny(agent, event, &res.reason);
                     return;
                 }
+            } else if res.is_outbound_egress {
+                let recovered = consume_recovery_rules(&session_id, &mut session_state, &home_dir);
+                record_decision(
+                    &home_dir,
+                    &cfg,
+                    &session_id,
+                    &mut session_state,
+                    &bot_ctx.bot_name,
+                    agent,
+                    &res.layer,
+                    &res.surface,
+                    event,
+                    "allow",
+                    res.match_source.as_deref(),
+                    &[],
+                    &res.near_misses,
+                    &recovered,
+                    res.egress_meta,
+                    &format!("{} allowed", res.surface),
+                );
             }
             write_allow(agent, event);
             return;
@@ -481,7 +554,11 @@ fn handle_hook(args: &[String]) {
                         &format!("tool-{}", low),
                         event,
                         "deny",
+                        Some("sensitive-path"),
                         &[rule_id],
+                        &[],
+                        &[],
+                        None,
                         &reason,
                     );
                     if eff == "deny" {
@@ -530,7 +607,11 @@ fn handle_hook(args: &[String]) {
                             "bot-memory",
                             event,
                             "deny",
+                            Some("bot-memory-write"),
                             &rule_ids,
+                            &[],
+                            &[],
+                            None,
                             &reason,
                         );
                         if eff == "deny" {
@@ -576,13 +657,38 @@ fn handle_hook(args: &[String]) {
                         &format!("tool-{}", low),
                         event,
                         "deny",
+                        Some("tool-url-query"),
                         &rule_ids,
+                        &[],
+                        &[],
+                        None,
                         &reason,
                     );
                     if eff == "deny" {
                         write_deny(agent, event, &reason);
                         return;
                     }
+                } else {
+                    let recovered = consume_recovery_rules(&session_id, &mut session_state, &home_dir);
+                    let near = inspect_near_misses(&target);
+                    record_decision(
+                        &home_dir,
+                        &cfg,
+                        &session_id,
+                        &mut session_state,
+                        &bot_ctx.bot_name,
+                        agent,
+                        "L3-egress",
+                        &format!("tool-{}", low),
+                        event,
+                        "allow",
+                        Some("tool-url-query"),
+                        &[],
+                        &near,
+                        &recovered,
+                        Some(make_egress_meta(&target, 0)),
+                        &format!("tool-{} allowed", low),
+                    );
                 }
             }
             write_allow(agent, event);
@@ -613,13 +719,38 @@ fn handle_hook(args: &[String]) {
                     "mcp",
                     event,
                     "deny",
+                    Some("mcp-args"),
                     &rule_ids,
+                    &[],
+                    &[],
+                    None,
                     &reason,
                 );
                 if eff == "deny" {
                     write_deny(agent, event, &reason);
                     return;
                 }
+            } else {
+                let recovered = consume_recovery_rules(&session_id, &mut session_state, &home_dir);
+                let near = inspect_near_misses(&serialized);
+                record_decision(
+                    &home_dir,
+                    &cfg,
+                    &session_id,
+                    &mut session_state,
+                    &bot_ctx.bot_name,
+                    agent,
+                    "L3-egress",
+                    "mcp",
+                    event,
+                    "allow",
+                    Some("mcp-args"),
+                    &[],
+                    &near,
+                    &recovered,
+                    Some(make_egress_meta(&serialized, 0)),
+                    "mcp allowed",
+                );
             }
         }
 
@@ -672,7 +803,11 @@ fn handle_hook(args: &[String]) {
                     "final-reply",
                     event,
                     "block",
+                    Some("final-reply"),
                     &rule_ids,
+                    &[],
+                    &[],
+                    None,
                     &reason,
                 );
                 if eff == "block" {
@@ -691,13 +826,41 @@ fn handle_hook(args: &[String]) {
                     "final-reply",
                     event,
                     "allow",
+                    Some("final-reply"),
                     &rule_ids,
+                    &[],
+                    &[],
+                    None,
                     &format!("Stop retry cap reached with residual findings ({})", labels),
                 );
             }
-        } else if session_state.stop_retry_count > 0 {
-            session_state.stop_retry_count = 0;
-            save_session_state(&session_id, &mut session_state, &home_dir);
+        } else {
+            if session_state.stop_retry_count > 0 {
+                session_state.stop_retry_count = 0;
+                save_session_state(&session_id, &mut session_state, &home_dir);
+            }
+            let near = inspect_near_misses(&final_msg);
+            let recovered = consume_recovery_rules(&session_id, &mut session_state, &home_dir);
+            if !near.is_empty() || !recovered.is_empty() {
+                record_decision(
+                    &home_dir,
+                    &cfg,
+                    &session_id,
+                    &mut session_state,
+                    &bot_ctx.bot_name,
+                    agent,
+                    "L4-stop",
+                    "final-reply",
+                    event,
+                    "allow",
+                    Some("final-reply"),
+                    &[],
+                    &near,
+                    &recovered,
+                    Some(make_egress_meta(&final_msg, 0)),
+                    "final-reply allowed",
+                );
+            }
         }
         write_allow(agent, event);
         return;
@@ -767,7 +930,11 @@ fn handle_check_argv(args: &[String]) {
             &res.surface,
             "check-argv",
             "deny",
+            res.match_source.as_deref(),
             &res.rule_ids,
+            &[],
+            &[],
+            None,
             &res.reason,
         );
         if eff == "deny" {
@@ -851,6 +1018,7 @@ fn main() {
             let cfg = load_config(&home_dir);
             let bots = list_orca_bots(&home_dir, &cfg);
             let stats = get_audit_stats(&home_dir);
+            let insights = compute_guard_insights(&home_dir);
             let memory_findings: Vec<Value> = bots
                 .iter()
                 .flat_map(|b| {
@@ -872,8 +1040,13 @@ fn main() {
                 "bots": bots,
                 "memoryFindings": memory_findings,
                 "stats": stats,
+                "insights": insights,
                 "checkedAt": now_ms()
             }));
+        }
+        "insights" => {
+            let insights = compute_guard_insights(&get_home_dir());
+            println!("{}", serde_json::to_string(&insights).unwrap_or_else(|_| "{}".to_string()));
         }
         "benchmark" => handle_benchmark(&args[1..]),
         _ => {

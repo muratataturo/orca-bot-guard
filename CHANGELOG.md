@@ -2,6 +2,22 @@
 
 All notable changes to `orca-bot-guard` will be documented in this file.
 
+## [0.5.1] - 2026-12-28
+
+### Fixed
+- **False positive on local file-path flags (`--text-file`, `--body-file`, `--card-file`, `--pairs-file`, `--file`, `gh gist create`, `curl -T/-F/-d @file`)**:
+  - Excluded local filesystem path arguments from outbound inline text scans in both JS and Rust engines while keeping deep referenced-file content scans intact. Prevents global rules like `LOCAL_USER_PATH` (`/Users/<name>`) from blocking clean outbound files purely because the file lives under the user's home directory.
+- **Regex validator non-capturing group false rejection**:
+  - Fixed `validateCustomRule` / `validate_custom_rule` so safe linear-time optional non-capturing groups (e.g. `(?:初期|仮)?パスワード`) pass validation while true nested quantifiers (`(a+)+`, `(?:a+)+`) remain rejected.
+
+### Added
+- **Zero-config, zero-raw-data observability for problem-driven rule evolution (JS & Rust parity)**:
+  - `matchSource` on audit entries (`prompt`, `sensitive-path`, `bot-memory-write`, `inline-args`, `referenced-file`, `stdin`, `tool-url-query`, `mcp-args`, `final-reply`, `cli-exfil-pipe`, `session-lockdown`).
+  - Allowed outbound egress telemetry (`egressMeta`: `{ chars, urls, files }`) and retry-recovery tracking (`recoveredFromRules` when a session retries and succeeds within 5 minutes of a block).
+  - Structural slip-through near-miss signals (`NM-MASKED-OR-ALLOWED-EMAIL`, `NM-URL-QUERY-PARAM`, `NM-HIGH-ENTROPY-TOKEN`, `NM-STRUCTURED-KV-LINE`, `NM-DIGIT-SEQUENCE`) storing only signal IDs with zero raw payload text.
+  - New `orca-bot-guard insights` CLI subcommand (JS & Rust) and **`Operational Insights`** card in the **`Audit & Insights`** panel tab highlighting false-positive/friction suspects (including repeat-deny bursts within 30s), near-miss signals, and cross-bot promotion candidates.
+  - Worker hot-reload for `~/.orca/bot-guard/config.json` and `~/.orca/bot-guard/policies/` during periodic reconciliation so CLI edits apply without manual plugin restart.
+
 ## [0.5.0] - 2026-12-26
 
 ### Added

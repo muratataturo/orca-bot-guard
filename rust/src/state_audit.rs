@@ -210,8 +210,9 @@ pub fn validate_custom_rule(raw: &CustomRule) -> Result<CustomRule, String> {
         if re_look.is_match(&pattern) {
             return Err("Lookarounds (?=, ?!, ?<=, ?<!) are not allowed for linear-time safety.".to_string());
         }
+        let nested_check = pattern.replace("(?:", "(");
         let re_nested = Regex::new(r"\([^()]*[+*?{][^()]*\)\s*(?:[+*?]|\{\d)").unwrap();
-        if re_nested.is_match(&pattern) {
+        if re_nested.is_match(&nested_check) {
             return Err("Nested quantifiers (e.g. (a+)+) are not allowed due to ReDoS risk.".to_string());
         }
         let compiled = RegexBuilder::new(&pattern)
@@ -360,8 +361,21 @@ pub struct SessionState {
     pub stop_retry_count: u32,
     #[serde(default, rename = "recentEvents")]
     pub recent_events: BTreeMap<String, u64>,
+    #[serde(default, rename = "lastDeniedRules")]
+    pub last_denied_rules: Vec<String>,
+    #[serde(default, rename = "lastDeniedSurface")]
+    pub last_denied_surface: String,
+    #[serde(default, rename = "lastDeniedAt")]
+    pub last_denied_at: u64,
     #[serde(default, rename = "updatedAt")]
     pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EgressMeta {
+    pub chars: usize,
+    pub urls: usize,
+    pub files: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -376,11 +390,86 @@ pub struct AuditRecord {
     pub decision: String,
     #[serde(skip_serializing_if = "Option::is_none", rename = "wouldDecision")]
     pub would_decision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "matchSource")]
+    pub match_source: Option<String>,
     #[serde(rename = "ruleIds")]
     pub rule_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", rename = "nearMisses")]
+    pub near_misses: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", rename = "recoveredFromRules")]
+    pub recovered_from_rules: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "egressMeta")]
+    pub egress_meta: Option<EgressMeta>,
     pub summary: String,
     #[serde(rename = "sessionLockedDown")]
     pub session_locked_down: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RuleHitInsight {
+    #[serde(rename = "ruleId")]
+    pub rule_id: String,
+    #[serde(rename = "isCustom")]
+    pub is_custom: bool,
+    #[serde(rename = "deniedCount")]
+    pub denied_count: usize,
+    #[serde(rename = "recoveredCount")]
+    pub recovered_count: usize,
+    pub bots: Vec<String>,
+    #[serde(rename = "topSources")]
+    pub top_sources: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NearMissInsight {
+    #[serde(rename = "signalId")]
+    pub signal_id: String,
+    pub count: usize,
+    pub bots: Vec<String>,
+    pub surfaces: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FalsePositiveSuspect {
+    #[serde(rename = "ruleId")]
+    pub rule_id: String,
+    pub bots: Vec<String>,
+    #[serde(rename = "deniedCount")]
+    pub denied_count: usize,
+    #[serde(rename = "recoveredCount")]
+    pub recovered_count: usize,
+    #[serde(rename = "topSources")]
+    pub top_sources: Vec<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PromotionCandidate {
+    pub label: String,
+    pub kind: String,
+    pub category: String,
+    pub bots: Vec<String>,
+    #[serde(rename = "deniedCount")]
+    pub denied_count: usize,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GuardInsights {
+    #[serde(rename = "egressAllowedCount")]
+    pub egress_allowed_count: usize,
+    #[serde(rename = "nearMissEventCount")]
+    pub near_miss_event_count: usize,
+    #[serde(rename = "recoveryCount")]
+    pub recovery_count: usize,
+    #[serde(rename = "ruleHits")]
+    pub rule_hits: Vec<RuleHitInsight>,
+    #[serde(rename = "nearMissHits")]
+    pub near_miss_hits: Vec<NearMissInsight>,
+    #[serde(rename = "falsePositiveSuspects")]
+    pub false_positive_suspects: Vec<FalsePositiveSuspect>,
+    #[serde(rename = "promotionCandidates")]
+    pub promotion_candidates: Vec<PromotionCandidate>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -547,6 +636,7 @@ pub fn clear_all_lockdowns(home_dir: &Path) -> usize {
     cleared
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn append_audit(
     home_dir: &Path,
     bot_name: &str,
@@ -556,7 +646,11 @@ pub fn append_audit(
     event: &str,
     decision: &str,
     would_decision: Option<&str>,
+    match_source: Option<&str>,
     rule_ids: &[String],
+    near_misses: &[String],
+    recovered_from_rules: &[String],
+    egress_meta: Option<EgressMeta>,
     summary: &str,
     session_locked_down: bool,
 ) {
@@ -571,13 +665,16 @@ pub fn append_audit(
     )
     .redacted_text;
 
-    let mut uniq_rules: Vec<String> = Vec::new();
-    let mut seen: HashSet<&str> = HashSet::new();
-    for r in rule_ids {
-        if seen.insert(r.as_str()) {
-            uniq_rules.push(r.clone());
+    let uniq = |items: &[String]| -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        for item in items {
+            if !item.is_empty() && seen.insert(item.as_str()) {
+                out.push(item.clone());
+            }
         }
-    }
+        out
+    };
 
     let rec = AuditRecord {
         timestamp: now_ms(),
@@ -588,7 +685,11 @@ pub fn append_audit(
         event: event.to_string(),
         decision: decision.to_string(),
         would_decision: would_decision.map(String::from),
-        rule_ids: uniq_rules,
+        match_source: match_source.filter(|s| !s.is_empty()).map(String::from),
+        rule_ids: uniq(rule_ids),
+        near_misses: uniq(near_misses),
+        recovered_from_rules: uniq(recovered_from_rules),
+        egress_meta,
         summary: scrubbed,
         session_locked_down,
     };
@@ -599,6 +700,340 @@ pub fn append_audit(
             let _ = writeln!(f, "{}", line);
         }
         chmod_private(&p, 0o600);
+    }
+}
+
+pub fn compute_guard_insights(home_dir: &Path) -> GuardInsights {
+    use std::collections::BTreeSet;
+
+    let mut records: Vec<AuditRecord> = Vec::new();
+    if let Ok(text) = fs::read_to_string(get_audit_path(home_dir)) {
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            if let Ok(rec) = serde_json::from_str::<AuditRecord>(line) {
+                records.push(rec);
+            }
+        }
+    }
+
+    // Load policy store (global + per-bot rules)
+    let dir = get_policies_dir(home_dir);
+    let mut global_rules: Vec<CustomRule> = Vec::new();
+    let mut bot_policies: BTreeMap<String, BotPolicy> = BTreeMap::new();
+    if let Ok(raw) = fs::read_to_string(dir.join("_global.json")) {
+        if let Ok(gf) = serde_json::from_str::<GlobalPolicyFile>(&raw) {
+            for r in gf.custom_rules {
+                if let Ok(vr) = validate_custom_rule(&r) {
+                    global_rules.push(vr);
+                }
+            }
+        }
+    }
+    if let Ok(rd) = fs::read_dir(&dir) {
+        for entry in rd.flatten() {
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if !fname.ends_with(".json") || fname == "_global.json" {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(entry.path()) {
+                if let Ok(bp) = serde_json::from_str::<BotPolicy>(&raw) {
+                    let bname = if bp.bot_name.trim().is_empty() {
+                        fname.trim_end_matches(".json").to_string()
+                    } else {
+                        bp.bot_name.trim().to_string()
+                    };
+                    bot_policies.insert(bname, bp);
+                }
+            }
+        }
+    }
+
+    let mut rule_meta_by_id: BTreeMap<String, (String, String, String)> = BTreeMap::new();
+    for r in &global_rules {
+        rule_meta_by_id.insert(r.id.clone(), (r.label.clone(), r.kind.clone(), r.category.clone()));
+    }
+    for bp in bot_policies.values() {
+        for r in &bp.custom_rules {
+            if let Ok(vr) = validate_custom_rule(r) {
+                rule_meta_by_id.insert(vr.id.clone(), (vr.label.clone(), vr.kind.clone(), vr.category.clone()));
+            }
+        }
+    }
+
+    struct RuleAgg {
+        denied_count: usize,
+        recovered_count: usize,
+        bots: BTreeSet<String>,
+        sources: BTreeMap<String, usize>,
+    }
+    struct NearAgg {
+        count: usize,
+        bots: BTreeSet<String>,
+        surfaces: BTreeSet<String>,
+    }
+
+    let mut egress_allowed_count = 0usize;
+    let mut near_miss_event_count = 0usize;
+    let mut recovery_count = 0usize;
+    let mut rule_map: BTreeMap<String, RuleAgg> = BTreeMap::new();
+    let mut nm_map: BTreeMap<String, NearAgg> = BTreeMap::new();
+    let mut burst_times: BTreeMap<(String, String, String), Vec<u64>> = BTreeMap::new();
+
+    for rec in &records {
+        let is_deny = rec.decision == "deny" || rec.decision == "block";
+        let is_would = rec.would_decision.as_deref() == Some("deny")
+            || rec.would_decision.as_deref() == Some("block");
+        let bot = if rec.bot_name.trim().is_empty() {
+            "unknown".to_string()
+        } else {
+            rec.bot_name.clone()
+        };
+        let src = rec
+            .match_source
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unspecified")
+            .to_string();
+
+        if is_deny || is_would {
+            for rid in &rec.rule_ids {
+                let agg = rule_map.entry(rid.clone()).or_insert(RuleAgg {
+                    denied_count: 0,
+                    recovered_count: 0,
+                    bots: BTreeSet::new(),
+                    sources: BTreeMap::new(),
+                });
+                agg.denied_count += 1;
+                agg.bots.insert(bot.clone());
+                *agg.sources.entry(src.clone()).or_insert(0) += 1;
+                burst_times
+                    .entry((bot.clone(), rec.surface.clone(), rid.clone()))
+                    .or_default()
+                    .push(rec.timestamp);
+            }
+        } else if rec.decision == "allow" {
+            if rec.egress_meta.is_some() {
+                egress_allowed_count += 1;
+            }
+            if !rec.near_misses.is_empty() {
+                near_miss_event_count += 1;
+                for sig in &rec.near_misses {
+                    let agg = nm_map.entry(sig.clone()).or_insert(NearAgg {
+                        count: 0,
+                        bots: BTreeSet::new(),
+                        surfaces: BTreeSet::new(),
+                    });
+                    agg.count += 1;
+                    agg.bots.insert(bot.clone());
+                    agg.surfaces.insert(rec.surface.clone());
+                }
+            }
+            if !rec.recovered_from_rules.is_empty() {
+                recovery_count += 1;
+                for rid in &rec.recovered_from_rules {
+                    let agg = rule_map.entry(rid.clone()).or_insert(RuleAgg {
+                        denied_count: 0,
+                        recovered_count: 0,
+                        bots: BTreeSet::new(),
+                        sources: BTreeMap::new(),
+                    });
+                    agg.recovered_count += 1;
+                    agg.bots.insert(bot.clone());
+                }
+            }
+        }
+    }
+
+    let mut burst_rules: HashSet<String> = HashSet::new();
+    for ((_bot, _surf, rid), mut times) in burst_times {
+        if times.len() < 2 {
+            continue;
+        }
+        times.sort_unstable();
+        for w in times.windows(2) {
+            if w[1].saturating_sub(w[0]) <= 30_000 {
+                burst_rules.insert(rid);
+                break;
+            }
+        }
+    }
+
+    let mut rule_hits: Vec<RuleHitInsight> = rule_map
+        .into_iter()
+        .map(|(rid, agg)| {
+            let mut src_vec: Vec<(String, usize)> = agg.sources.into_iter().collect();
+            src_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let top_sources: Vec<String> = src_vec.into_iter().take(3).map(|(s, _)| s).collect();
+            RuleHitInsight {
+                is_custom: rid.starts_with("CUSTOM-") || rule_meta_by_id.contains_key(&rid),
+                rule_id: rid,
+                denied_count: agg.denied_count,
+                recovered_count: agg.recovered_count,
+                bots: agg.bots.into_iter().collect(),
+                top_sources,
+            }
+        })
+        .collect();
+    rule_hits.sort_by(|a, b| {
+        b.denied_count
+            .cmp(&a.denied_count)
+            .then_with(|| b.recovered_count.cmp(&a.recovered_count))
+            .then_with(|| a.rule_id.cmp(&b.rule_id))
+    });
+
+    let mut near_miss_hits: Vec<NearMissInsight> = nm_map
+        .into_iter()
+        .map(|(signal_id, agg)| NearMissInsight {
+            signal_id,
+            count: agg.count,
+            bots: agg.bots.into_iter().collect(),
+            surfaces: agg.surfaces.into_iter().collect(),
+        })
+        .collect();
+    near_miss_hits.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.signal_id.cmp(&b.signal_id)));
+
+    let mut false_positive_suspects: Vec<FalsePositiveSuspect> = Vec::new();
+    for rh in &rule_hits {
+        let is_burst = burst_rules.contains(&rh.rule_id);
+        if rh.recovered_count > 0 || is_burst {
+            let reason = if rh.recovered_count > 0 && is_burst {
+                "retry-recovery-and-repeat-burst"
+            } else if rh.recovered_count > 0 {
+                "retry-recovery"
+            } else {
+                "repeat-deny-burst"
+            };
+            false_positive_suspects.push(FalsePositiveSuspect {
+                rule_id: rh.rule_id.clone(),
+                bots: rh.bots.clone(),
+                denied_count: rh.denied_count,
+                recovered_count: rh.recovered_count,
+                top_sources: rh.top_sources.clone(),
+                reason: reason.to_string(),
+            });
+        }
+    }
+
+    // Promotion candidates from duplicated bot definitions + multi-bot / proven custom rule hits
+    let mut promo_map: BTreeMap<String, PromotionCandidate> = BTreeMap::new();
+    struct DefAgg {
+        label: String,
+        kind: String,
+        category: String,
+        bots: BTreeSet<String>,
+    }
+    let mut dup_by_pattern: BTreeMap<String, DefAgg> = BTreeMap::new();
+    let mut dup_by_label: BTreeMap<String, DefAgg> = BTreeMap::new();
+
+    for (bot_name, bp) in &bot_policies {
+        for r in &bp.custom_rules {
+            if !r.enabled {
+                continue;
+            }
+            if let Ok(vr) = validate_custom_rule(r) {
+                let pkey = format!("{}:{}", vr.kind, vr.pattern.to_lowercase());
+                let pa = dup_by_pattern.entry(pkey).or_insert(DefAgg {
+                    label: vr.label.clone(),
+                    kind: vr.kind.clone(),
+                    category: vr.category.clone(),
+                    bots: BTreeSet::new(),
+                });
+                pa.bots.insert(bot_name.clone());
+
+                let la = dup_by_label.entry(vr.label.clone()).or_insert(DefAgg {
+                    label: vr.label.clone(),
+                    kind: vr.kind.clone(),
+                    category: vr.category.clone(),
+                    bots: BTreeSet::new(),
+                });
+                la.bots.insert(bot_name.clone());
+            }
+        }
+    }
+
+    for agg in dup_by_pattern.into_values().chain(dup_by_label.into_values()) {
+        if agg.bots.len() >= 2 {
+            let key = format!("{}:{}:{}", agg.label, agg.kind, agg.category);
+            promo_map.entry(key).or_insert(PromotionCandidate {
+                label: agg.label,
+                kind: agg.kind,
+                category: agg.category,
+                bots: agg.bots.into_iter().collect(),
+                denied_count: 0,
+                reason: "defined-in-multiple-bots".to_string(),
+            });
+        }
+    }
+
+    for rh in &rule_hits {
+        if !rh.is_custom {
+            continue;
+        }
+        let (label, kind, category) = rule_meta_by_id.get(&rh.rule_id).cloned().unwrap_or_else(|| {
+            let lbl = rh
+                .rule_id
+                .strip_prefix("CUSTOM-")
+                .and_then(|s| s.rsplit_once('-').map(|(a, _)| a.to_string()))
+                .unwrap_or_else(|| rh.rule_id.clone());
+            (lbl, "custom".to_string(), "unknown".to_string())
+        });
+        let key = format!("{}:{}:{}", label, kind, category);
+        if rh.bots.len() >= 2 {
+            if let Some(existing) = promo_map.get_mut(&key) {
+                existing.denied_count = existing.denied_count.max(rh.denied_count);
+                let mut merged: BTreeSet<String> = existing.bots.iter().cloned().collect();
+                for b in &rh.bots {
+                    merged.insert(b.clone());
+                }
+                existing.bots = merged.into_iter().collect();
+            } else {
+                promo_map.insert(
+                    key,
+                    PromotionCandidate {
+                        label,
+                        kind,
+                        category,
+                        bots: rh.bots.clone(),
+                        denied_count: rh.denied_count,
+                        reason: "triggered-across-multiple-bots".to_string(),
+                    },
+                );
+            }
+        } else if rh.denied_count >= 3 && rh.recovered_count == 0 {
+            if let Some(existing) = promo_map.get_mut(&key) {
+                existing.denied_count = existing.denied_count.max(rh.denied_count);
+            } else {
+                promo_map.insert(
+                    key,
+                    PromotionCandidate {
+                        label,
+                        kind,
+                        category,
+                        bots: rh.bots.clone(),
+                        denied_count: rh.denied_count,
+                        reason: "proven-custom-rule".to_string(),
+                    },
+                );
+            }
+        }
+    }
+
+    let mut promotion_candidates: Vec<PromotionCandidate> = promo_map.into_values().collect();
+    promotion_candidates.sort_by(|a, b| {
+        b.bots
+            .len()
+            .cmp(&a.bots.len())
+            .then_with(|| b.denied_count.cmp(&a.denied_count))
+            .then_with(|| a.label.cmp(&b.label))
+    });
+
+    GuardInsights {
+        egress_allowed_count,
+        near_miss_event_count,
+        recovery_count,
+        rule_hits,
+        near_miss_hits,
+        false_positive_suspects,
+        promotion_candidates,
     }
 }
 

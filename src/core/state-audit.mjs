@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { scanSecretsAndPII } from './detector.mjs'
+import { loadPolicyStore, validateCustomRule } from './policy.mjs'
 
 export const DEFAULT_CONFIG = {
   hostIntegrationEnabled: false,
@@ -84,10 +85,22 @@ export function loadSessionState(sessionId, homeDir) {
       lockedDown: Boolean(parsed.lockedDown),
       stopRetryCount: Number(parsed.stopRetryCount) || 0,
       recentEvents: parsed.recentEvents && typeof parsed.recentEvents === 'object' ? parsed.recentEvents : {},
+      lastDeniedRules: Array.isArray(parsed.lastDeniedRules) ? parsed.lastDeniedRules.map(String) : [],
+      lastDeniedSurface: typeof parsed.lastDeniedSurface === 'string' ? parsed.lastDeniedSurface : '',
+      lastDeniedAt: Number(parsed.lastDeniedAt) || 0,
       updatedAt: Number(parsed.updatedAt) || 0
     }
   } catch {
-    return { denyCount: 0, lockedDown: false, stopRetryCount: 0, recentEvents: {}, updatedAt: 0 }
+    return {
+      denyCount: 0,
+      lockedDown: false,
+      stopRetryCount: 0,
+      recentEvents: {},
+      lastDeniedRules: [],
+      lastDeniedSurface: '',
+      lastDeniedAt: 0,
+      updatedAt: 0
+    }
   }
 }
 
@@ -124,6 +137,9 @@ export function appendAudit(entry, homeDir) {
   // Scrub summary text to guarantee zero raw secret/PII leakage into audit.jsonl
   const rawSummary = String(entry.summary || '').slice(0, 240)
   const scrubbedSummary = scanSecretsAndPII(rawSummary, { checkInjection: false }).redactedText
+  const uniq = (arr) => (Array.isArray(arr) ? [...new Set(arr.map(String).filter(Boolean))] : [])
+  const nearMisses = uniq(entry.nearMisses)
+  const recoveredFromRules = uniq(entry.recoveredFromRules)
   const record = {
     timestamp: Date.now(),
     botName: String(entry.botName || 'unknown'),
@@ -132,13 +148,274 @@ export function appendAudit(entry, homeDir) {
     surface: String(entry.surface || 'unknown'),
     event: String(entry.event || 'unknown'),
     decision: String(entry.decision || 'allow'),
-    wouldDecision: entry.wouldDecision ? String(entry.wouldDecision) : undefined,
-    ruleIds: Array.isArray(entry.ruleIds) ? [...new Set(entry.ruleIds.map(String))] : [],
+    ...(entry.wouldDecision ? { wouldDecision: String(entry.wouldDecision) } : {}),
+    ...(entry.matchSource ? { matchSource: String(entry.matchSource) } : {}),
+    ruleIds: uniq(entry.ruleIds),
+    ...(nearMisses.length > 0 ? { nearMisses } : {}),
+    ...(recoveredFromRules.length > 0 ? { recoveredFromRules } : {}),
+    ...(entry.egressMeta && typeof entry.egressMeta === 'object'
+      ? {
+          egressMeta: {
+            chars: Number(entry.egressMeta.chars) || 0,
+            urls: Number(entry.egressMeta.urls) || 0,
+            files: Number(entry.egressMeta.files) || 0
+          }
+        }
+      : {}),
     summary: scrubbedSummary,
     sessionLockedDown: Boolean(entry.sessionLockedDown)
   }
   fs.appendFileSync(auditPath, JSON.stringify(record) + '\n', { mode: 0o600 })
   return record
+}
+
+export function computeGuardInsights(homeDir, policyStore, overrideRecords) {
+  let records = []
+  if (Array.isArray(overrideRecords)) {
+    records = overrideRecords
+  } else {
+    try {
+      const lines = fs.readFileSync(getAuditPath(homeDir), 'utf8').split(/\r?\n/).filter(Boolean)
+      for (const line of lines) {
+        try {
+          records.push(JSON.parse(line))
+        } catch {}
+      }
+    } catch {}
+  }
+
+  const store = policyStore && typeof policyStore === 'object' ? policyStore : loadPolicyStore(homeDir)
+  const globalRules = Array.isArray(store.globalRules) ? store.globalRules : []
+  const botPolicies = store.botPolicies && typeof store.botPolicies === 'object' ? store.botPolicies : {}
+
+  const ruleMetaById = new Map()
+  for (const r of globalRules) {
+    const v = validateCustomRule(r)
+    if (v.ok) ruleMetaById.set(v.rule.id, { label: v.rule.label, kind: v.rule.kind, category: v.rule.category })
+  }
+  for (const bp of Object.values(botPolicies)) {
+    for (const r of bp?.customRules || []) {
+      const v = validateCustomRule(r)
+      if (v.ok) ruleMetaById.set(v.rule.id, { label: v.rule.label, kind: v.rule.kind, category: v.rule.category })
+    }
+  }
+
+  let egressAllowedCount = 0
+  let nearMissEventCount = 0
+  let recoveryCount = 0
+  const ruleMap = new Map()
+  const nmMap = new Map()
+  const burstTimes = new Map()
+
+  for (const rec of records) {
+    if (!rec || typeof rec !== 'object') continue
+    const isDeny = rec.decision === 'deny' || rec.decision === 'block'
+    const isWould = rec.wouldDecision === 'deny' || rec.wouldDecision === 'block'
+    const bot = String(rec.botName || '').trim() || 'unknown'
+    const src = String(rec.matchSource || '').trim() || 'unspecified'
+
+    if (isDeny || isWould) {
+      for (const rid of Array.isArray(rec.ruleIds) ? rec.ruleIds : []) {
+        let agg = ruleMap.get(rid)
+        if (!agg) {
+          agg = { deniedCount: 0, recoveredCount: 0, bots: new Set(), sources: new Map() }
+          ruleMap.set(rid, agg)
+        }
+        agg.deniedCount++
+        agg.bots.add(bot)
+        agg.sources.set(src, (agg.sources.get(src) || 0) + 1)
+        const bKey = `${bot}\0${rec.surface || ''}\0${rid}`
+        if (!burstTimes.has(bKey)) burstTimes.set(bKey, [])
+        burstTimes.get(bKey).push(Number(rec.timestamp) || 0)
+      }
+    } else if (rec.decision === 'allow') {
+      if (rec.egressMeta && typeof rec.egressMeta === 'object') {
+        egressAllowedCount++
+      }
+      if (Array.isArray(rec.nearMisses) && rec.nearMisses.length > 0) {
+        nearMissEventCount++
+        for (const sig of rec.nearMisses) {
+          let agg = nmMap.get(sig)
+          if (!agg) {
+            agg = { count: 0, bots: new Set(), surfaces: new Set() }
+            nmMap.set(sig, agg)
+          }
+          agg.count++
+          agg.bots.add(bot)
+          agg.surfaces.add(String(rec.surface || ''))
+        }
+      }
+      if (Array.isArray(rec.recoveredFromRules) && rec.recoveredFromRules.length > 0) {
+        recoveryCount++
+        for (const rid of rec.recoveredFromRules) {
+          let agg = ruleMap.get(rid)
+          if (!agg) {
+            agg = { deniedCount: 0, recoveredCount: 0, bots: new Set(), sources: new Map() }
+            ruleMap.set(rid, agg)
+          }
+          agg.recoveredCount++
+          agg.bots.add(bot)
+        }
+      }
+    }
+  }
+
+  const burstRules = new Set()
+  for (const [bKey, times] of burstTimes.entries()) {
+    if (times.length < 2) continue
+    times.sort((a, b) => a - b)
+    for (let i = 1; i < times.length; i++) {
+      if (times[i] - times[i - 1] <= 30_000) {
+        burstRules.add(bKey.split('\0')[2])
+        break
+      }
+    }
+  }
+
+  const ruleHits = [...ruleMap.entries()]
+    .map(([ruleId, agg]) => {
+      const topSources = [...agg.sources.entries()]
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .slice(0, 3)
+        .map(([s]) => s)
+      return {
+        ruleId,
+        isCustom: ruleId.startsWith('CUSTOM-') || ruleMetaById.has(ruleId),
+        deniedCount: agg.deniedCount,
+        recoveredCount: agg.recoveredCount,
+        bots: [...agg.bots].sort(),
+        topSources
+      }
+    })
+    .sort((a, b) => b.deniedCount - a.deniedCount || b.recoveredCount - a.recoveredCount || a.ruleId.localeCompare(b.ruleId))
+
+  const nearMissHits = [...nmMap.entries()]
+    .map(([signalId, agg]) => ({
+      signalId,
+      count: agg.count,
+      bots: [...agg.bots].sort(),
+      surfaces: [...agg.surfaces].sort()
+    }))
+    .sort((a, b) => b.count - a.count || a.signalId.localeCompare(b.signalId))
+
+  const falsePositiveSuspects = []
+  for (const rh of ruleHits) {
+    const isBurst = burstRules.has(rh.ruleId)
+    if (rh.recoveredCount > 0 || isBurst) {
+      const reason =
+        rh.recoveredCount > 0 && isBurst
+          ? 'retry-recovery-and-repeat-burst'
+          : rh.recoveredCount > 0
+            ? 'retry-recovery'
+            : 'repeat-deny-burst'
+      falsePositiveSuspects.push({
+        ruleId: rh.ruleId,
+        bots: rh.bots,
+        deniedCount: rh.deniedCount,
+        recoveredCount: rh.recoveredCount,
+        topSources: rh.topSources,
+        reason
+      })
+    }
+  }
+
+  const promoMap = new Map()
+  const dupByPattern = new Map()
+  const dupByLabel = new Map()
+
+  for (const [botName, bp] of Object.entries(botPolicies)) {
+    for (const r of bp?.customRules || []) {
+      if (r?.enabled === false) continue
+      const v = validateCustomRule(r)
+      if (!v.ok) continue
+      const vr = v.rule
+      const pKey = `${vr.kind}:${vr.pattern.toLowerCase()}`
+      if (!dupByPattern.has(pKey)) {
+        dupByPattern.set(pKey, { label: vr.label, kind: vr.kind, category: vr.category, bots: new Set() })
+      }
+      dupByPattern.get(pKey).bots.add(botName)
+
+      if (!dupByLabel.has(vr.label)) {
+        dupByLabel.set(vr.label, { label: vr.label, kind: vr.kind, category: vr.category, bots: new Set() })
+      }
+      dupByLabel.get(vr.label).bots.add(botName)
+    }
+  }
+
+  for (const agg of [...dupByPattern.values(), ...dupByLabel.values()]) {
+    if (agg.bots.size >= 2) {
+      const key = `${agg.label}:${agg.kind}:${agg.category}`
+      if (!promoMap.has(key)) {
+        promoMap.set(key, {
+          label: agg.label,
+          kind: agg.kind,
+          category: agg.category,
+          bots: [...agg.bots].sort(),
+          deniedCount: 0,
+          reason: 'defined-in-multiple-bots'
+        })
+      }
+    }
+  }
+
+  for (const rh of ruleHits) {
+    if (!rh.isCustom) continue
+    let meta = ruleMetaById.get(rh.ruleId)
+    if (!meta) {
+      let lbl = rh.ruleId
+      if (lbl.startsWith('CUSTOM-')) {
+        const rest = lbl.slice('CUSTOM-'.length)
+        const dash = rest.lastIndexOf('-')
+        if (dash > 0) lbl = rest.slice(0, dash)
+      }
+      meta = { label: lbl, kind: 'custom', category: 'unknown' }
+    }
+    const key = `${meta.label}:${meta.kind}:${meta.category}`
+    if (rh.bots.length >= 2) {
+      if (promoMap.has(key)) {
+        const ex = promoMap.get(key)
+        ex.deniedCount = Math.max(ex.deniedCount, rh.deniedCount)
+        ex.bots = [...new Set([...ex.bots, ...rh.bots])].sort()
+      } else {
+        promoMap.set(key, {
+          label: meta.label,
+          kind: meta.kind,
+          category: meta.category,
+          bots: [...rh.bots],
+          deniedCount: rh.deniedCount,
+          reason: 'triggered-across-multiple-bots'
+        })
+      }
+    } else if (rh.deniedCount >= 3 && rh.recoveredCount === 0) {
+      if (promoMap.has(key)) {
+        const ex = promoMap.get(key)
+        ex.deniedCount = Math.max(ex.deniedCount, rh.deniedCount)
+      } else {
+        promoMap.set(key, {
+          label: meta.label,
+          kind: meta.kind,
+          category: meta.category,
+          bots: [...rh.bots],
+          deniedCount: rh.deniedCount,
+          reason: 'proven-custom-rule'
+        })
+      }
+    }
+  }
+
+  const promotionCandidates = [...promoMap.values()].sort(
+    (a, b) => b.bots.length - a.bots.length || b.deniedCount - a.deniedCount || a.label.localeCompare(b.label)
+  )
+
+  return {
+    egressAllowedCount,
+    nearMissEventCount,
+    recoveryCount,
+    ruleHits,
+    nearMissHits,
+    falsePositiveSuspects,
+    promotionCandidates
+  }
 }
 
 export function readRecentAudit(limit = 50, homeDir) {

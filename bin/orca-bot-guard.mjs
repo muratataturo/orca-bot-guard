@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { evaluateArgv, evaluateCommand } from '../src/core/command-guard.mjs'
-import { checkSensitivePath, isBotMemoryPath, scanSecretsAndPII } from '../src/core/detector.mjs'
+import { checkSensitivePath, inspectNearMisses, isBotMemoryPath, scanSecretsAndPII } from '../src/core/detector.mjs'
 import { loadPolicyStore, resolveEffectivePolicy } from '../src/core/policy.mjs'
 import {
   getHostSummary,
@@ -16,6 +16,7 @@ import {
 import {
   appendAudit,
   clearAllLockdowns,
+  computeGuardInsights,
   getHomeDir,
   loadConfig,
   loadSessionState,
@@ -99,16 +100,60 @@ function writeDeny(agent, event, reason) {
   return emitJson({})
 }
 
-function recordDecision({ homeDir, config, sessionId, sessionState, botName, agent, layer, surface, event, action, ruleIds, reason }) {
+const RECOVERY_WINDOW_MS = 300_000
+const RE_COUNT_URL = /https?:\/\/[^\s"'<>)\]]+/gi
+
+function consumeRecoveryRules(sessionId, sessionState, homeDir) {
+  const prev = Array.isArray(sessionState.lastDeniedRules) ? sessionState.lastDeniedRules : []
+  const at = Number(sessionState.lastDeniedAt) || 0
+  if (prev.length > 0 && at > 0 && Date.now() - at <= RECOVERY_WINDOW_MS) {
+    sessionState.lastDeniedRules = []
+    sessionState.lastDeniedSurface = ''
+    sessionState.lastDeniedAt = 0
+    saveSessionState(sessionId, sessionState, homeDir)
+    return prev
+  }
+  return []
+}
+
+function makeEgressMeta(text, files = 0) {
+  const s = String(text || '')
+  const m = s.match(RE_COUNT_URL)
+  return { chars: Array.from(s).length, urls: m ? m.length : 0, files }
+}
+
+function recordDecision({
+  homeDir,
+  config,
+  sessionId,
+  sessionState,
+  botName,
+  agent,
+  layer,
+  surface,
+  event,
+  action,
+  matchSource,
+  ruleIds,
+  nearMisses,
+  recoveredFromRules,
+  egressMeta,
+  reason
+}) {
   const isBlock = action === 'deny' || action === 'block'
   const effectiveAction = isBlock && config.mode === 'audit-only' ? 'allow' : action
   let lockedDown = sessionState.lockedDown
 
-  if (isBlock && config.mode === 'enforce' && layer !== 'L4-stop' && layer !== 'L6-lockdown') {
-    sessionState.denyCount = (sessionState.denyCount || 0) + 1
-    if (sessionState.denyCount >= (config.autoLockdownThreshold || 2)) {
-      sessionState.lockedDown = true
-      lockedDown = true
+  if (isBlock && config.mode === 'enforce') {
+    sessionState.lastDeniedRules = Array.isArray(ruleIds) ? [...new Set(ruleIds.map(String))] : []
+    sessionState.lastDeniedSurface = String(surface || '')
+    sessionState.lastDeniedAt = Date.now()
+    if (layer !== 'L4-stop' && layer !== 'L6-lockdown') {
+      sessionState.denyCount = (sessionState.denyCount || 0) + 1
+      if (sessionState.denyCount >= (config.autoLockdownThreshold || 2)) {
+        sessionState.lockedDown = true
+        lockedDown = true
+      }
     }
     saveSessionState(sessionId, sessionState, homeDir)
   }
@@ -122,7 +167,11 @@ function recordDecision({ homeDir, config, sessionId, sessionState, botName, age
       event,
       decision: effectiveAction,
       wouldDecision: isBlock && config.mode === 'audit-only' ? action : undefined,
+      matchSource,
       ruleIds,
+      nearMisses,
+      recoveredFromRules,
+      egressMeta,
       summary: reason || `${surface} allowed`,
       sessionLockedDown: lockedDown
     },
@@ -254,6 +303,7 @@ async function handleHook(args) {
           surface: 'prompt',
           event,
           action: 'deny',
+          matchSource: 'prompt',
           ruleIds: scan.findings.map((f) => f.ruleId),
           reason
         })
@@ -305,10 +355,31 @@ async function handleHook(args) {
           surface: res.surface,
           event,
           action: 'deny',
+          matchSource: res.matchSource,
           ruleIds: res.ruleIds,
           reason: res.reason
         })
         if (eff === 'deny') return writeDeny(agent, event, res.reason)
+      } else if (res.isOutboundEgress) {
+        const recoveredFromRules = consumeRecoveryRules(sessionId, sessionState, homeDir)
+        recordDecision({
+          homeDir,
+          config,
+          sessionId,
+          sessionState,
+          botName: botCtx.botName,
+          agent,
+          layer: res.layer,
+          surface: res.surface,
+          event,
+          action: 'allow',
+          matchSource: res.matchSource,
+          ruleIds: [],
+          nearMisses: res.nearMisses,
+          recoveredFromRules,
+          egressMeta: res.egressMeta,
+          reason: `${res.surface} allowed`
+        })
       }
       return writeAllow(agent, event)
     }
@@ -331,6 +402,7 @@ async function handleHook(args) {
             surface: `tool-${low}`,
             event,
             action: 'deny',
+            matchSource: 'sensitive-path',
             ruleIds: [pathCheck.ruleId || 'PATH-CREDENTIAL-FILE'],
             reason
           })
@@ -361,6 +433,7 @@ async function handleHook(args) {
               surface: 'bot-memory',
               event,
               action: 'deny',
+              matchSource: 'bot-memory-write',
               ruleIds: scan.findings.map((f) => f.ruleId),
               reason
             })
@@ -395,10 +468,31 @@ async function handleHook(args) {
             surface: `tool-${low}`,
             event,
             action: 'deny',
+            matchSource: 'tool-url-query',
             ruleIds: scan.findings.map((f) => f.ruleId),
             reason
           })
           if (eff === 'deny') return writeDeny(agent, event, reason)
+        } else {
+          const recoveredFromRules = consumeRecoveryRules(sessionId, sessionState, homeDir)
+          recordDecision({
+            homeDir,
+            config,
+            sessionId,
+            sessionState,
+            botName: botCtx.botName,
+            agent,
+            layer: 'L3-egress',
+            surface: `tool-${low}`,
+            event,
+            action: 'allow',
+            matchSource: 'tool-url-query',
+            ruleIds: [],
+            nearMisses: inspectNearMisses(target),
+            recoveredFromRules,
+            egressMeta: makeEgressMeta(target, 0),
+            reason: `tool-${low} allowed`
+          })
         }
       }
       return writeAllow(agent, event)
@@ -427,10 +521,31 @@ async function handleHook(args) {
           surface: 'mcp',
           event,
           action: 'deny',
+          matchSource: 'mcp-args',
           ruleIds: scan.findings.map((f) => f.ruleId),
           reason
         })
         if (eff === 'deny') return writeDeny(agent, event, reason)
+      } else {
+        const recoveredFromRules = consumeRecoveryRules(sessionId, sessionState, homeDir)
+        recordDecision({
+          homeDir,
+          config,
+          sessionId,
+          sessionState,
+          botName: botCtx.botName,
+          agent,
+          layer: 'L3-egress',
+          surface: 'mcp',
+          event,
+          action: 'allow',
+          matchSource: 'mcp-args',
+          ruleIds: [],
+          nearMisses: inspectNearMisses(serialized),
+          recoveredFromRules,
+          egressMeta: makeEgressMeta(serialized, 0),
+          reason: 'mcp allowed'
+        })
       }
     }
 
@@ -475,6 +590,7 @@ async function handleHook(args) {
           surface: 'final-reply',
           event,
           action: 'block',
+          matchSource: 'final-reply',
           ruleIds: scan.findings.map((f) => f.ruleId),
           reason
         })
@@ -492,13 +608,38 @@ async function handleHook(args) {
           surface: 'final-reply',
           event,
           action: 'allow',
+          matchSource: 'final-reply',
           ruleIds: scan.findings.map((f) => f.ruleId),
           reason: `Stop retry cap reached with residual findings (${labels})`
         })
       }
-    } else if (sessionState.stopRetryCount > 0) {
-      sessionState.stopRetryCount = 0
-      saveSessionState(sessionId, sessionState, homeDir)
+    } else {
+      if (sessionState.stopRetryCount > 0) {
+        sessionState.stopRetryCount = 0
+        saveSessionState(sessionId, sessionState, homeDir)
+      }
+      const nearMisses = inspectNearMisses(finalMsg)
+      const recoveredFromRules = consumeRecoveryRules(sessionId, sessionState, homeDir)
+      if (nearMisses.length > 0 || recoveredFromRules.length > 0) {
+        recordDecision({
+          homeDir,
+          config,
+          sessionId,
+          sessionState,
+          botName: botCtx.botName,
+          agent,
+          layer: 'L4-stop',
+          surface: 'final-reply',
+          event,
+          action: 'allow',
+          matchSource: 'final-reply',
+          ruleIds: [],
+          nearMisses,
+          recoveredFromRules,
+          egressMeta: makeEgressMeta(finalMsg, 0),
+          reason: 'final-reply allowed'
+        })
+      }
     }
     return writeAllow(agent, event)
   }
@@ -564,6 +705,7 @@ async function handleCheckArgv(args) {
       surface: res.surface,
       event: 'check-argv',
       action: 'deny',
+      matchSource: res.matchSource,
       ruleIds: res.ruleIds,
       reason: res.reason
     })
@@ -594,6 +736,10 @@ async function main() {
   }
   if (cmd === 'status') {
     emitJson(getHostSummary(homeDir))
+    return
+  }
+  if (cmd === 'insights') {
+    emitJson(computeGuardInsights(homeDir))
     return
   }
   if (cmd === 'scan-text') {

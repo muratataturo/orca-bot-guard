@@ -328,6 +328,15 @@ export default function BotGuardPanel() {
   const memAlerts = summary?.memoryFindings ?? []
   const disclosure = summary?.targetPathsDisclosure ?? []
   const policies = summary?.policies ?? { schemaVersion: 1, globalRules: [], botPolicies: {} }
+  const insights = summary?.insights ?? {
+    egressAllowedCount: 0,
+    nearMissEventCount: 0,
+    recoveryCount: 0,
+    ruleHits: [],
+    nearMissHits: [],
+    falsePositiveSuspects: [],
+    promotionCandidates: []
+  }
 
   const botNames = [...new Set([...bots.map((b) => b.name), ...Object.keys(policies.botPolicies)])].sort()
   if (policyScope !== GLOBAL_SCOPE && !botNames.includes(policyScope)) {
@@ -676,12 +685,75 @@ export default function BotGuardPanel() {
           </Stack>
         </Tab>
 
-        <Tab value="audit" label="Audit Log" icon="file-text">
+        <Tab value="audit" label="Audit & Insights" icon="file-text">
           <Stack gap="sm">
+            <Card
+              title="Operational Insights"
+              description="Zero-raw-data signals for false positives, slip-through near-misses, and cross-bot rule promotion."
+            >
+              <Stack gap="xs">
+                <KeyValue
+                  items={[
+                    { label: 'Egress Allowed', value: String(insights.egressAllowedCount), tone: 'neutral' },
+                    {
+                      label: 'Near-Miss Signals',
+                      value: String(insights.nearMissEventCount),
+                      tone: insights.nearMissEventCount > 0 ? 'accent' : 'neutral'
+                    },
+                    {
+                      label: 'Retry Recoveries',
+                      value: String(insights.recoveryCount),
+                      tone: insights.recoveryCount > 0 ? 'warning' : 'neutral'
+                    },
+                    {
+                      label: 'Promotion Candidates',
+                      value: String(insights.promotionCandidates.length),
+                      tone: insights.promotionCandidates.length > 0 ? 'accent' : 'neutral'
+                    }
+                  ]}
+                />
+                {insights.falsePositiveSuspects.length > 0 ? (
+                  <Stack gap="none">
+                    <Text size="xs" muted>False-Positive / Friction Suspects</Text>
+                    <KeyValue
+                      items={insights.falsePositiveSuspects.slice(0, 6).map((fp) => ({
+                        label: fp.ruleId,
+                        value: `${fp.deniedCount} denied / ${fp.recoveredCount} recovered (${fp.reason}; ${fp.topSources.join(', ') || 'unspecified'})`,
+                        tone: 'warning' as const
+                      }))}
+                    />
+                  </Stack>
+                ) : null}
+                {insights.nearMissHits.length > 0 ? (
+                  <Stack gap="none">
+                    <Text size="xs" muted>Slip-Through Near-Miss Signals</Text>
+                    <KeyValue
+                      items={insights.nearMissHits.slice(0, 6).map((nm) => ({
+                        label: nm.signalId,
+                        value: `${nm.count} event(s) on ${nm.surfaces.join(', ') || '-'}`,
+                        tone: 'accent' as const
+                      }))}
+                    />
+                  </Stack>
+                ) : null}
+                {insights.promotionCandidates.length > 0 ? (
+                  <Stack gap="none">
+                    <Text size="xs" muted>Cross-Bot Promotion Candidates</Text>
+                    <KeyValue
+                      items={insights.promotionCandidates.slice(0, 6).map((pc) => ({
+                        label: pc.label,
+                        value: `${pc.bots.join(', ')} (${pc.reason})`,
+                        tone: 'success' as const
+                      }))}
+                    />
+                  </Stack>
+                ) : null}
+              </Stack>
+            </Card>
             {recentAudit.length === 0 ? (
               <EmptyState
                 title="No audit events yet"
-                description="Blocked prompts, sensitive reads, outbound leaks, and Stop gate actions appear here with zero raw secrets."
+                description="Blocked prompts, sensitive reads, outbound leaks, allowed egress telemetry, and Stop gate actions appear here with zero raw secrets."
                 icon="file-text"
               />
             ) : (
@@ -692,18 +764,34 @@ export default function BotGuardPanel() {
                   { key: 'bot', label: 'Bot' },
                   { key: 'decision', label: 'Decision' },
                   { key: 'layer', label: 'Layer' },
-                  { key: 'rules', label: 'Rules' }
+                  { key: 'rules', label: 'Rules / Signals' }
                 ]}
-                rows={recentAudit.map((r, i) => ({
-                  key: `${r.timestamp}-${i}`,
-                  cells: {
-                    when: { type: 'relative', at: r.timestamp },
-                    bot: r.botName,
-                    decision: r.wouldDecision ? `would-${r.wouldDecision}` : r.decision,
-                    layer: r.layer,
-                    rules: r.ruleIds.join(', ') || '-'
+                rows={recentAudit.map((r, i) => {
+                  const baseDec = r.wouldDecision ? `would-${r.wouldDecision}` : r.decision
+                  const decTag =
+                    r.decision === 'allow' && r.recoveredFromRules && r.recoveredFromRules.length > 0
+                      ? `${baseDec} [recovered]`
+                      : r.decision === 'allow' && r.nearMisses && r.nearMisses.length > 0
+                        ? `${baseDec} [near-miss]`
+                        : baseDec
+                  const layerLabel = r.matchSource ? `${r.layer} (${r.matchSource})` : r.layer
+                  const rulesOrSignals =
+                    r.ruleIds.length > 0
+                      ? r.ruleIds.join(', ')
+                      : r.nearMisses && r.nearMisses.length > 0
+                        ? r.nearMisses.join(', ')
+                        : '-'
+                  return {
+                    key: `${r.timestamp}-${i}`,
+                    cells: {
+                      when: { type: 'relative', at: r.timestamp },
+                      bot: r.botName,
+                      decision: decTag,
+                      layer: layerLabel,
+                      rules: rulesOrSignals
+                    }
                   }
-                }))}
+                })}
               />
             )}
           </Stack>

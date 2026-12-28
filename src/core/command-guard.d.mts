@@ -1,11 +1,21 @@
 import type { GuardConfig } from './state-audit.mjs'
 
+export interface EgressMeta {
+  chars: number
+  urls: number
+  files: number
+}
+
 export interface CommandDecision {
   action: 'allow' | 'deny'
   layer: string
   surface: string
+  matchSource?: string
   ruleIds: string[]
   reason: string
+  isOutboundEgress?: boolean
+  nearMisses?: string[]
+  egressMeta?: EgressMeta
 }
 
 export declare function tokenizeCommand(cmd: string): string[]

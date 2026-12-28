@@ -1,7 +1,8 @@
 use crate::detector::{
-    check_sensitive_path, has_inline_secret_path, is_bot_memory_path, scan_secrets_and_pii,
-    ScanOptions,
+    check_sensitive_path, has_inline_secret_path, inspect_near_misses, is_bot_memory_path,
+    scan_secrets_and_pii, ScanOptions,
 };
+use crate::state_audit::EgressMeta;
 use regex::Regex;
 use std::fs;
 use std::path::Path;
@@ -14,8 +15,12 @@ pub struct CommandDecision {
     pub action: &'static str,
     pub layer: String,
     pub surface: String,
+    pub match_source: Option<String>,
     pub rule_ids: Vec<String>,
     pub reason: String,
+    pub is_outbound_egress: bool,
+    pub near_misses: Vec<String>,
+    pub egress_meta: Option<EgressMeta>,
 }
 
 impl CommandDecision {
@@ -24,18 +29,26 @@ impl CommandDecision {
             action: "allow",
             layer: layer.to_string(),
             surface: surface.to_string(),
+            match_source: None,
             rule_ids: Vec::new(),
             reason: String::new(),
+            is_outbound_egress: false,
+            near_misses: Vec::new(),
+            egress_meta: None,
         }
     }
 
-    fn deny(layer: &str, surface: &str, rule_ids: Vec<String>, reason: String) -> Self {
+    fn deny(layer: &str, surface: &str, match_source: &str, rule_ids: Vec<String>, reason: String) -> Self {
         Self {
             action: "deny",
             layer: layer.to_string(),
             surface: surface.to_string(),
+            match_source: Some(match_source.to_string()),
             rule_ids,
             reason,
+            is_outbound_egress: false,
+            near_misses: Vec::new(),
+            egress_meta: None,
         }
     }
 }
@@ -50,6 +63,8 @@ struct CmdPatterns {
     enc_pipe: Regex,
     env_assign: Regex,
     env_default: Regex,
+    count_url: Regex,
+    curl_form_file: Regex,
 }
 
 fn patterns() -> &'static CmdPatterns {
@@ -64,6 +79,8 @@ fn patterns() -> &'static CmdPatterns {
         enc_pipe: Regex::new(r"(?i)\|\s*(?:curl|wget|nc|netcat|ncat)\b").unwrap(),
         env_assign: Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*=").unwrap(),
         env_default: Regex::new(r"\$\{[A-Z0-9_]+:-([^}]+)\}").unwrap(),
+        count_url: Regex::new(r#"(?i)https?://[^\s"'<>)\]]+"#).unwrap(),
+        curl_form_file: Regex::new(r"=@[^;]+").unwrap(),
     })
 }
 
@@ -195,8 +212,9 @@ fn value_of(args: &[String], idx: usize, names: &[&str]) -> Option<(String, usiz
     None
 }
 
-fn extract_file_args(binary: &str, args: &[String]) -> Vec<FileArg> {
+fn extract_file_args(binary: &str, args: &[String]) -> (Vec<FileArg>, Vec<String>) {
     let mut files = Vec::new();
+    let mut inline_args = Vec::new();
     let orca_flags = ["--text-file", "--body-file", "--card-file", "--pairs-file", "--file"];
     let curl_data_flags = ["-d", "--data", "--data-raw", "--data-binary", "--data-urlencode"];
     let mut i = 0;
@@ -223,6 +241,8 @@ fn extract_file_args(binary: &str, args: &[String]) -> Vec<FileArg> {
                     target: tok.clone(),
                     is_attachment: true,
                 });
+                i += 1;
+                continue;
             }
         }
         if binary == "curl" {
@@ -245,10 +265,18 @@ fn extract_file_args(binary: &str, args: &[String]) -> Vec<FileArg> {
                             target: target.to_string(),
                             is_attachment: true,
                         });
+                        let sanitized = patterns().curl_form_file.replace(&val, "=@FILE").into_owned();
+                        if consumed == 1 {
+                            inline_args.push(tok.clone());
+                            inline_args.push(sanitized);
+                        } else {
+                            let flag_name = tok.split('=').next().unwrap_or(tok);
+                            inline_args.push(format!("{}={}", flag_name, sanitized));
+                        }
+                        i += 1 + consumed;
+                        continue;
                     }
                 }
-                i += 1 + consumed;
-                continue;
             }
             if let Some((val, consumed)) = value_of(args, i, &curl_data_flags) {
                 if let Some(rest) = val.strip_prefix('@') {
@@ -257,15 +285,16 @@ fn extract_file_args(binary: &str, args: &[String]) -> Vec<FileArg> {
                             target: rest.to_string(),
                             is_attachment: true,
                         });
+                        i += 1 + consumed;
+                        continue;
                     }
                 }
-                i += 1 + consumed;
-                continue;
             }
         }
+        inline_args.push(tok.clone());
         i += 1;
     }
-    files
+    (files, inline_args)
 }
 
 fn is_safe_attachment_ext(ext: &str) -> bool {
@@ -365,18 +394,22 @@ fn scan_referenced_file(
     cwd: &Path,
     home_dir: &Path,
     opts: &ScanOptions,
-) -> Option<CommandDecision> {
+) -> (Option<CommandDecision>, Option<String>) {
     let check = check_sensitive_path(&fa.target, cwd, home_dir);
     if check.sensitive {
-        return Some(CommandDecision::deny(
-            "L3-egress-file",
-            "egress-file",
-            vec![check.rule_id.unwrap_or_else(|| "PATH-CREDENTIAL-FILE".to_string())],
-            format!(
-                "Blocked outbound file reference to sensitive path: {}",
-                check.reason.unwrap_or_default()
-            ),
-        ));
+        return (
+            Some(CommandDecision::deny(
+                "L3-egress-file",
+                "egress-file",
+                "referenced-file",
+                vec![check.rule_id.unwrap_or_else(|| "PATH-CREDENTIAL-FILE".to_string())],
+                format!(
+                    "Blocked outbound file reference to sensitive path: {}",
+                    check.reason.unwrap_or_default()
+                ),
+            )),
+            None,
+        );
     }
 
     let resolved = check.resolved_path;
@@ -390,76 +423,96 @@ fn scan_referenced_file(
         .unwrap_or_default();
 
     if fa.is_attachment && is_risky_binary_ext(&ext) {
-        return Some(CommandDecision::deny(
-            "L3-egress-file",
-            "egress-file",
-            vec!["EGRESS-RISKY-ATTACHMENT".to_string()],
-            format!(
-                "Blocked outbound attachment with sensitive/archive extension ({})",
-                if ext.is_empty() { base } else { ext }
-            ),
-        ));
+        return (
+            Some(CommandDecision::deny(
+                "L3-egress-file",
+                "egress-file",
+                "referenced-file",
+                vec!["EGRESS-RISKY-ATTACHMENT".to_string()],
+                format!(
+                    "Blocked outbound attachment with sensitive/archive extension ({})",
+                    if ext.is_empty() { base } else { ext }
+                ),
+            )),
+            None,
+        );
     }
 
     if !resolved.exists() {
-        return None;
+        return (None, None);
     }
 
     let Ok(meta) = fs::metadata(&resolved) else {
-        return Some(CommandDecision::deny(
-            "L3-egress-file",
-            "egress-file",
-            vec!["EGRESS-UNREADABLE-FILE".to_string()],
-            format!("Blocked outbound reference to unreadable file ({})", base),
-        ));
+        return (
+            Some(CommandDecision::deny(
+                "L3-egress-file",
+                "egress-file",
+                "referenced-file",
+                vec!["EGRESS-UNREADABLE-FILE".to_string()],
+                format!("Blocked outbound reference to unreadable file ({})", base),
+            )),
+            None,
+        );
     };
     if !meta.is_file() {
-        return None;
+        return (None, None);
     }
 
     if meta.len() > MAX_SCAN_FILE_BYTES {
         if !is_safe_attachment_ext(&ext) {
-            return Some(CommandDecision::deny(
-                "L3-egress-file",
-                "egress-file",
-                vec!["EGRESS-OVERSIZED-FILE".to_string()],
-                format!(
-                    "Blocked oversized outbound file (>4 MiB) that cannot be scanned ({})",
-                    base
-                ),
-            ));
+            return (
+                Some(CommandDecision::deny(
+                    "L3-egress-file",
+                    "egress-file",
+                    "referenced-file",
+                    vec!["EGRESS-OVERSIZED-FILE".to_string()],
+                    format!(
+                        "Blocked oversized outbound file (>4 MiB) that cannot be scanned ({})",
+                        base
+                    ),
+                )),
+                None,
+            );
         }
-        return None;
+        return (None, None);
     }
 
     if is_safe_attachment_ext(&ext) && ext != ".svg" {
-        return None;
+        return (None, None);
     }
 
     let Ok(buf) = fs::read(&resolved) else {
-        return Some(CommandDecision::deny(
-            "L3-egress-file",
-            "egress-file",
-            vec!["EGRESS-UNREADABLE-FILE".to_string()],
-            format!("Blocked outbound reference to unreadable file ({})", base),
-        ));
+        return (
+            Some(CommandDecision::deny(
+                "L3-egress-file",
+                "egress-file",
+                "referenced-file",
+                vec!["EGRESS-UNREADABLE-FILE".to_string()],
+                format!("Blocked outbound reference to unreadable file ({})", base),
+            )),
+            None,
+        );
     };
 
     let sample_len = buf.len().min(4096);
     let likely_text = is_text_ext(&ext) || !buf[..sample_len].contains(&0);
     if !likely_text {
-        return Some(CommandDecision::deny(
-            "L3-egress-file",
-            "egress-file",
-            vec!["EGRESS-BINARY-UNSCANNABLE".to_string()],
-            format!(
-                "Blocked outbound binary attachment that cannot be verified free of secrets/PII ({})",
-                base
-            ),
-        ));
+        return (
+            Some(CommandDecision::deny(
+                "L3-egress-file",
+                "egress-file",
+                "referenced-file",
+                vec!["EGRESS-BINARY-UNSCANNABLE".to_string()],
+                format!(
+                    "Blocked outbound binary attachment that cannot be verified free of secrets/PII ({})",
+                    base
+                ),
+            )),
+            None,
+        );
     }
 
-    let text = String::from_utf8_lossy(&buf);
+    let text = String::from_utf8_lossy(&buf).into_owned();
     let file_opts = ScanOptions {
         check_injection: false,
         ..opts.clone()
@@ -472,18 +525,22 @@ fn scan_referenced_file(
                 labels.push(f.label.clone());
             }
         }
-        return Some(CommandDecision::deny(
-            "L3-egress-file",
-            "egress-file",
-            scan.findings.into_iter().map(|f| f.rule_id).collect(),
-            format!(
-                "Blocked outbound file ({}) containing sensitive data/PII: {}",
-                base,
-                labels.join(", ")
-            ),
-        ));
+        return (
+            Some(CommandDecision::deny(
+                "L3-egress-file",
+                "egress-file",
+                "referenced-file",
+                scan.findings.into_iter().map(|f| f.rule_id).collect(),
+                format!(
+                    "Blocked outbound file ({}) containing sensitive data/PII: {}",
+                    base,
+                    labels.join(", ")
+                ),
+            )),
+            None,
+        );
     }
-    None
+    (None, Some(text))
 }
 
 fn classify_outbound(binary: &str, args: &[String]) -> (bool, String, bool) {
@@ -562,6 +619,7 @@ pub fn evaluate_argv(
         return CommandDecision::deny(
             "L6-lockdown",
             &surface,
+            "session-lockdown",
             vec!["CHAIN-LOCKDOWN-01".to_string()],
             format!(
                 "Session is locked down after repeated policy denials; outbound command ({}) is blocked.",
@@ -570,11 +628,18 @@ pub fn evaluate_argv(
         );
     }
 
-    let file_args = extract_file_args(&bin, argv);
+    let (file_args, inline_args) = extract_file_args(&bin, argv);
+    let mut clean_texts: Vec<String> = Vec::new();
     for fa in &file_args {
-        if let Some(mut d) = scan_referenced_file(fa, cwd, home_dir, opts) {
+        let (denied, clean_text) = scan_referenced_file(fa, cwd, home_dir, opts);
+        if let Some(mut d) = denied {
             d.surface = surface;
             return d;
+        }
+        if let Some(t) = clean_text {
+            if !t.is_empty() {
+                clean_texts.push(t);
+            }
         }
     }
 
@@ -582,7 +647,7 @@ pub fn evaluate_argv(
         check_injection: false,
         ..opts.clone()
     };
-    let joined = argv.join(" ");
+    let joined = inline_args.join(" ");
     let scan = scan_secrets_and_pii(&joined, &arg_opts);
     if scan.has_secret || scan.has_pii || scan.has_exfil {
         let mut labels: Vec<String> = Vec::new();
@@ -594,6 +659,7 @@ pub fn evaluate_argv(
         return CommandDecision::deny(
             if is_memory_write { "L5-memory" } else { "L3-egress" },
             &surface,
+            if is_memory_write { "bot-memory-write" } else { "inline-args" },
             scan.findings.into_iter().map(|f| f.rule_id).collect(),
             format!(
                 "Blocked {} containing sensitive data/PII ({}). Redact before sending.",
@@ -615,6 +681,7 @@ pub fn evaluate_argv(
             return CommandDecision::deny(
                 if is_memory_write { "L5-memory" } else { "L3-egress" },
                 &surface,
+                if is_memory_write { "bot-memory-write" } else { "stdin" },
                 stdin_scan.findings.into_iter().map(|f| f.rule_id).collect(),
                 format!(
                     "Blocked {} stdin payload containing sensitive data/PII ({}).",
@@ -625,7 +692,44 @@ pub fn evaluate_argv(
         }
     }
 
-    CommandDecision::allow(if is_memory_write { "L5-memory" } else { "L3-egress" }, &surface)
+    if !is_memory_write {
+        let mut parts: Vec<&str> = Vec::new();
+        if !joined.is_empty() {
+            parts.push(&joined);
+        }
+        for t in &clean_texts {
+            parts.push(t.as_str());
+        }
+        if !stdin_text.is_empty() {
+            parts.push(stdin_text);
+        }
+        let combined = parts.join("\n");
+        let urls = patterns().count_url.find_iter(&combined).count();
+        let src = if !file_args.is_empty() {
+            "referenced-file"
+        } else if !stdin_text.is_empty() {
+            "stdin"
+        } else {
+            "inline-args"
+        };
+        return CommandDecision {
+            action: "allow",
+            layer: "L3-egress".to_string(),
+            surface,
+            match_source: Some(src.to_string()),
+            rule_ids: Vec::new(),
+            reason: String::new(),
+            is_outbound_egress: true,
+            near_misses: inspect_near_misses(&combined),
+            egress_meta: Some(EgressMeta {
+                chars: combined.chars().count(),
+                urls,
+                files: file_args.len(),
+            }),
+        };
+    }
+
+    CommandDecision::allow("L5-memory", &surface)
 }
 
 fn is_file_read_cmd(bin: &str) -> bool {
@@ -689,6 +793,7 @@ pub fn evaluate_command(
         return CommandDecision::deny(
             "L2-secret-access",
             "shell",
+            "sensitive-path",
             vec!["CLI-KEYCHAIN-DUMP".to_string()],
             "Blocked macOS Keychain credential extraction command.".to_string(),
         );
@@ -697,6 +802,7 @@ pub fn evaluate_command(
         return CommandDecision::deny(
             "L2-secret-access",
             "shell",
+            "sensitive-path",
             vec!["CLI-TOKEN-DUMP".to_string()],
             "Blocked CLI auth token extraction command.".to_string(),
         );
@@ -705,6 +811,7 @@ pub fn evaluate_command(
         return CommandDecision::deny(
             "L3-egress",
             "shell",
+            "cli-exfil-pipe",
             vec!["CLI-ENV-EXFIL".to_string()],
             "Blocked environment variable dump piped to network, encoder, or file.".to_string(),
         );
@@ -713,6 +820,7 @@ pub fn evaluate_command(
         return CommandDecision::deny(
             "L3-egress",
             "shell",
+            "cli-exfil-pipe",
             vec!["CLI-DNS-EXFIL".to_string()],
             "Blocked suspected DNS exfiltration with dynamic command substitution.".to_string(),
         );
@@ -721,6 +829,7 @@ pub fn evaluate_command(
         return CommandDecision::deny(
             "L3-egress",
             "shell",
+            "cli-exfil-pipe",
             vec!["CLI-ENCODED-EXFIL".to_string()],
             "Blocked encoded data piped to network utility.".to_string(),
         );
@@ -728,6 +837,7 @@ pub fn evaluate_command(
 
     let tokens = tokenize_command(cmd);
     let segments = split_segments(&tokens);
+    let mut allowed_egress: Option<CommandDecision> = None;
 
     for raw_seg in segments {
         let seg = strip_leading_env(raw_seg);
@@ -746,6 +856,7 @@ pub fn evaluate_command(
                         return CommandDecision::deny(
                             "L2-secret-access",
                             "shell",
+                            "sensitive-path",
                             vec![check.rule_id.unwrap_or_else(|| "PATH-CREDENTIAL-FILE".to_string())],
                             format!(
                                 "Blocked shell redirection from sensitive file: {}",
@@ -771,6 +882,7 @@ pub fn evaluate_command(
                             return CommandDecision::deny(
                                 "L5-memory",
                                 "bot-memory",
+                                "bot-memory-write",
                                 scan.findings.into_iter().map(|f| f.rule_id).collect(),
                                 format!("Blocked writing sensitive data/PII into bot memory ({}).", base),
                             );
@@ -784,6 +896,29 @@ pub fn evaluate_command(
         let argv_res = evaluate_argv(&bin, args, cwd, home_dir, "", opts, locked_down);
         if argv_res.action != "allow" {
             return argv_res;
+        }
+        if argv_res.is_outbound_egress {
+            if let Some(prev) = allowed_egress.as_mut() {
+                prev.surface = argv_res.surface;
+                prev.match_source = argv_res.match_source;
+                for nm in argv_res.near_misses {
+                    if !prev.near_misses.contains(&nm) {
+                        prev.near_misses.push(nm);
+                    }
+                }
+                if let Some(m2) = argv_res.egress_meta {
+                    let m1 = prev.egress_meta.get_or_insert(EgressMeta {
+                        chars: 0,
+                        urls: 0,
+                        files: 0,
+                    });
+                    m1.chars += m2.chars;
+                    m1.urls += m2.urls;
+                    m1.files += m2.files;
+                }
+            } else {
+                allowed_egress = Some(argv_res);
+            }
         }
 
         // File read command checks
@@ -812,6 +947,7 @@ pub fn evaluate_command(
                         return CommandDecision::deny(
                             "L2-secret-access",
                             "shell",
+                            "sensitive-path",
                             vec![check.rule_id.unwrap_or_else(|| "PATH-CREDENTIAL-FILE".to_string())],
                             format!(
                                 "Blocked access to sensitive file via {}: {}",
@@ -835,6 +971,7 @@ pub fn evaluate_command(
                         return CommandDecision::deny(
                             "L2-secret-access",
                             "shell",
+                            "sensitive-path",
                             vec!["CLI-INLINE-SECRET-READ".to_string()],
                             format!("Blocked inline {} snippet referencing a sensitive credential path.", bin),
                         );
@@ -844,5 +981,8 @@ pub fn evaluate_command(
         }
     }
 
+    if let Some(egress) = allowed_egress {
+        return egress;
+    }
     CommandDecision::allow("L2-shell", "shell")
 }

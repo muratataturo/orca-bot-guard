@@ -1467,6 +1467,102 @@ pub fn check_sensitive_path(target_path: &str, cwd: &Path, home_dir: &Path) -> P
     }
 }
 
+struct NearMissPatterns {
+    re_email: Regex,
+    re_url: Regex,
+    re_url_query: Regex,
+    re_token: Regex,
+    re_kv_line: Regex,
+    re_digits: Regex,
+    re_date8: Regex,
+}
+
+fn near_miss_patterns() -> &'static NearMissPatterns {
+    static NM: OnceLock<NearMissPatterns> = OnceLock::new();
+    NM.get_or_init(|| NearMissPatterns {
+        re_email: Regex::new(r"(?i)\b[A-Za-z0-9._%+\-*]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b").unwrap(),
+        re_url: Regex::new(r#"(?i)https?://[^\s"'<>)\]]+"#).unwrap(),
+        re_url_query: Regex::new(r#"(?i)https?://[^\s"'<>)\]]+\?[^\s"'<>)\]]+=[^\s"'<>)\]]+"#).unwrap(),
+        re_token: Regex::new(r"[A-Za-z0-9_-]{24,}").unwrap(),
+        re_kv_line: Regex::new(
+            r"(?i)(?:顧客|購入者|申込者|契約者|請求|注文|口座|名義|氏名|連絡先|アカウント|会員|番号|パスワード|トークン|シークレット|\b(?:customer|account|billing|invoice|order|client|member|user_id|account_id|secret|token|key|pass)\b)[^\r\n:：=]{0,16}[:：=][ \t\u{3000}]*[^\s\r\n]{2,}"
+        ).unwrap(),
+        re_digits: Regex::new(r"\d{3,6}(?:-\d{2,6}){1,3}|\d{8,19}").unwrap(),
+        re_date8: Regex::new(r"^20\d{6}$").unwrap(),
+    })
+}
+
+fn is_high_entropy_token(tok: &str) -> bool {
+    let mut upper = 0usize;
+    let mut lower = 0usize;
+    let mut digits = 0usize;
+    let mut seen = [false; 128];
+    let mut distinct = 0usize;
+    for b in tok.bytes() {
+        if (b as usize) < 128 && !seen[b as usize] {
+            seen[b as usize] = true;
+            distinct += 1;
+        }
+        if b.is_ascii_uppercase() {
+            upper += 1;
+        } else if b.is_ascii_lowercase() {
+            lower += 1;
+        } else if b.is_ascii_digit() {
+            digits += 1;
+        }
+    }
+    upper >= 2 && lower >= 2 && digits >= 2 && distinct >= 10
+}
+
+fn is_nm_adj(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')
+}
+
+pub fn inspect_near_misses(raw_text: &str) -> Vec<String> {
+    let cleaned = strip_benign_tokens(raw_text);
+    if cleaned.is_empty() {
+        return Vec::new();
+    }
+    let nm = near_miss_patterns();
+    let mut signals: Vec<String> = Vec::new();
+
+    if nm.re_email.is_match(&cleaned) {
+        signals.push("NM-MASKED-OR-ALLOWED-EMAIL".to_string());
+    }
+    if nm.re_url_query.is_match(&cleaned) {
+        signals.push("NM-URL-QUERY-PARAM".to_string());
+    }
+
+    let no_urls = nm.re_url.replace_all(&cleaned, " ");
+    for m in nm.re_token.find_iter(&no_urls) {
+        if is_high_entropy_token(m.as_str()) {
+            signals.push("NM-HIGH-ENTROPY-TOKEN".to_string());
+            break;
+        }
+    }
+    if nm.re_kv_line.is_match(&cleaned) {
+        signals.push("NM-STRUCTURED-KV-LINE".to_string());
+    }
+
+    let bytes = no_urls.as_bytes();
+    for m in nm.re_digits.find_iter(&no_urls) {
+        let val = m.as_str();
+        if nm.re_date8.is_match(val) {
+            continue;
+        }
+        if m.start() > 0 && is_nm_adj(bytes[m.start() - 1]) {
+            continue;
+        }
+        if m.end() < bytes.len() && is_nm_adj(bytes[m.end()]) {
+            continue;
+        }
+        signals.push("NM-DIGIT-SEQUENCE".to_string());
+        break;
+    }
+
+    signals
+}
+
 pub fn is_bot_memory_path(target_path: &str, home_dir: &Path) -> bool {
     if target_path.trim().is_empty() {
         return false;

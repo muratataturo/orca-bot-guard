@@ -13,7 +13,16 @@ export interface SessionState {
   lockedDown: boolean
   stopRetryCount: number
   recentEvents: Record<string, number>
+  lastDeniedRules?: string[]
+  lastDeniedSurface?: string
+  lastDeniedAt?: number
   updatedAt: number
+}
+
+export interface EgressMeta {
+  chars: number
+  urls: number
+  files: number
 }
 
 export interface AuditRecord {
@@ -25,9 +34,57 @@ export interface AuditRecord {
   event: string
   decision: string
   wouldDecision?: string
+  matchSource?: string
   ruleIds: string[]
+  nearMisses?: string[]
+  recoveredFromRules?: string[]
+  egressMeta?: EgressMeta
   summary: string
   sessionLockedDown: boolean
+}
+
+export interface RuleHitInsight {
+  ruleId: string
+  isCustom: boolean
+  deniedCount: number
+  recoveredCount: number
+  bots: string[]
+  topSources: string[]
+}
+
+export interface NearMissInsight {
+  signalId: string
+  count: number
+  bots: string[]
+  surfaces: string[]
+}
+
+export interface FalsePositiveSuspect {
+  ruleId: string
+  bots: string[]
+  deniedCount: number
+  recoveredCount: number
+  topSources: string[]
+  reason: string
+}
+
+export interface PromotionCandidate {
+  label: string
+  kind: string
+  category: string
+  bots: string[]
+  deniedCount: number
+  reason: string
+}
+
+export interface GuardInsights {
+  egressAllowedCount: number
+  nearMissEventCount: number
+  recoveryCount: number
+  ruleHits: RuleHitInsight[]
+  nearMissHits: NearMissInsight[]
+  falsePositiveSuspects: FalsePositiveSuspect[]
+  promotionCandidates: PromotionCandidate[]
 }
 
 export interface AuditStats {
@@ -61,4 +118,5 @@ export declare function clearAllLockdowns(homeDir?: string): { cleared: number }
 export declare function appendAudit(entry: Partial<AuditRecord>, homeDir?: string): AuditRecord
 export declare function readRecentAudit(limit?: number, homeDir?: string): AuditRecord[]
 export declare function getAuditStats(homeDir?: string): AuditStats
+export declare function computeGuardInsights(homeDir?: string, policyStore?: import('./policy.mjs').PolicyStore, overrideRecords?: AuditRecord[]): GuardInsights
 export declare function verifyAuditFile(homeDir?: string, customPath?: string): AuditVerifyResult

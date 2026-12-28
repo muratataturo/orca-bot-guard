@@ -1,7 +1,9 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { checkSensitivePath, isBotMemoryPath, scanSecretsAndPII } from './detector.mjs'
+import { checkSensitivePath, inspectNearMisses, isBotMemoryPath, scanSecretsAndPII } from './detector.mjs'
+
+const RE_COUNT_URL = /https?:\/\/[^\s"'<>)\]]+/gi
 
 const MAX_SCAN_FILE_BYTES = 4 * 1024 * 1024
 
@@ -107,6 +109,7 @@ function stripLeadingEnvAssignments(seg) {
 
 function extractFileArgsFromArgv(binary, args) {
   const files = []
+  const inlineArgs = []
   const isFlag = (tok, names) => names.some((n) => tok === n || tok.startsWith(n + '='))
   const valueOf = (idx, names) => {
     const tok = args[idx]
@@ -132,6 +135,7 @@ function extractFileArgsFromArgv(binary, args) {
       // `gh gist create <files...>`
       if (binary === 'gh' && args[0] === 'gist' && args[1] === 'create' && i >= 2 && !tok.startsWith('-')) {
         files.push({ flag: 'gist-file', target: tok, isAttachment: true })
+        continue
       }
     }
     if (binary === 'curl') {
@@ -147,22 +151,34 @@ function extractFileArgsFromArgv(binary, args) {
         const res = valueOf(i, ['-F', '--form'])
         if (res && res.val) {
           const m = res.val.match(/=@([^;]+)/)
-          if (m) files.push({ flag: '-F', target: m[1], isAttachment: true })
-          i += res.consumed
-          continue
+          if (m) {
+            files.push({ flag: '-F', target: m[1], isAttachment: true })
+            const sanitizedVal = res.val.replace(/=@[^;]+/, '=@FILE')
+            if (res.consumed === 1) {
+              inlineArgs.push(tok, sanitizedVal)
+            } else {
+              inlineArgs.push(`${tok.split('=')[0]}=${sanitizedVal}`)
+            }
+            i += res.consumed
+            continue
+          }
         }
       }
       if (isFlag(tok, curlDataFileFlags)) {
         const res = valueOf(i, curlDataFileFlags)
         if (res && res.val && res.val.startsWith('@')) {
-          files.push({ flag: tok.split('=')[0], target: res.val.slice(1), isAttachment: true })
-          i += res.consumed
-          continue
+          const target = res.val.slice(1)
+          if (target && target !== '-') {
+            files.push({ flag: tok.split('=')[0], target, isAttachment: true })
+            i += res.consumed
+            continue
+          }
         }
       }
     }
+    inlineArgs.push(tok)
   }
-  return files
+  return { files, inlineArgs }
 }
 
 function scanReferencedFile(entry, cwd, homeDir, config) {
@@ -171,6 +187,7 @@ function scanReferencedFile(entry, cwd, homeDir, config) {
     return {
       blocked: true,
       layer: 'L3-egress-file',
+      matchSource: 'referenced-file',
       ruleIds: [pathCheck.ruleId || 'PATH-CREDENTIAL-FILE'],
       reason: `Blocked outbound file reference to sensitive path: ${pathCheck.reason}`
     }
@@ -185,13 +202,14 @@ function scanReferencedFile(entry, cwd, homeDir, config) {
     return {
       blocked: true,
       layer: 'L3-egress-file',
+      matchSource: 'referenced-file',
       ruleIds: ['EGRESS-RISKY-ATTACHMENT'],
       reason: `Blocked outbound attachment with sensitive/archive extension (${ext || base})`
     }
   }
 
   if (!fs.existsSync(resolved)) {
-    return { blocked: false, ruleIds: [] }
+    return { blocked: false, ruleIds: [], cleanText: '' }
   }
 
   let stat
@@ -201,27 +219,29 @@ function scanReferencedFile(entry, cwd, homeDir, config) {
     return {
       blocked: true,
       layer: 'L3-egress-file',
+      matchSource: 'referenced-file',
       ruleIds: ['EGRESS-UNREADABLE-FILE'],
       reason: `Blocked outbound reference to unreadable file (${base})`
     }
   }
-  if (!stat.isFile()) return { blocked: false, ruleIds: [] }
+  if (!stat.isFile()) return { blocked: false, ruleIds: [], cleanText: '' }
 
   if (stat.size > MAX_SCAN_FILE_BYTES) {
     if (!SAFE_ATTACHMENT_EXTS.has(ext)) {
       return {
         blocked: true,
         layer: 'L3-egress-file',
+        matchSource: 'referenced-file',
         ruleIds: ['EGRESS-OVERSIZED-FILE'],
         reason: `Blocked oversized outbound file (>4 MiB) that cannot be scanned (${base})`
       }
     }
-    return { blocked: false, ruleIds: [] }
+    return { blocked: false, ruleIds: [], cleanText: '' }
   }
 
   // Skip scanning pure binary media formats that cannot be meaningfully scanned as UTF-8
   if (SAFE_ATTACHMENT_EXTS.has(ext) && ext !== '.svg') {
-    return { blocked: false, ruleIds: [] }
+    return { blocked: false, ruleIds: [], cleanText: '' }
   }
 
   try {
@@ -231,6 +251,7 @@ function scanReferencedFile(entry, cwd, homeDir, config) {
       return {
         blocked: true,
         layer: 'L3-egress-file',
+        matchSource: 'referenced-file',
         ruleIds: ['EGRESS-BINARY-UNSCANNABLE'],
         reason: `Blocked outbound binary attachment that cannot be verified free of secrets/PII (${base})`
       }
@@ -246,19 +267,21 @@ function scanReferencedFile(entry, cwd, homeDir, config) {
       return {
         blocked: true,
         layer: 'L3-egress-file',
+        matchSource: 'referenced-file',
         ruleIds: scan.findings.map((f) => f.ruleId),
         reason: `Blocked outbound file (${base}) containing sensitive data/PII: ${[...new Set(scan.findings.map((f) => f.label))].join(', ')}`
       }
     }
+    return { blocked: false, ruleIds: [], cleanText: text }
   } catch {
     return {
       blocked: true,
       layer: 'L3-egress-file',
+      matchSource: 'referenced-file',
       ruleIds: ['EGRESS-UNREADABLE-FILE'],
       reason: `Blocked outbound reference to unreadable file (${base})`
     }
   }
-  return { blocked: false, ruleIds: [] }
 }
 
 function classifyOutboundArgv(binary, args) {
@@ -328,13 +351,15 @@ export function evaluateArgv(binary, argv, { cwd = process.cwd(), homeDir = os.h
       action: 'deny',
       layer: 'L6-lockdown',
       surface: cls.surface,
+      matchSource: 'session-lockdown',
       ruleIds: ['CHAIN-LOCKDOWN-01'],
       reason: `Session is locked down after repeated policy denials; outbound command (${cls.surface}) is blocked.`
     }
   }
 
-  // Check all referenced files deeply
-  const fileArgs = extractFileArgsFromArgv(bin, args)
+  // Check all referenced files deeply while excluding local file-path tokens from inline arg scans
+  const { files: fileArgs, inlineArgs } = extractFileArgsFromArgv(bin, args)
+  const cleanReferencedTexts = []
   for (const fa of fileArgs) {
     const res = scanReferencedFile(fa, cwd, homeDir, config)
     if (res.blocked) {
@@ -342,14 +367,16 @@ export function evaluateArgv(binary, argv, { cwd = process.cwd(), homeDir = os.h
         action: 'deny',
         layer: res.layer,
         surface: cls.surface,
+        matchSource: res.matchSource || 'referenced-file',
         ruleIds: res.ruleIds,
         reason: res.reason
       }
     }
+    if (res.cleanText) cleanReferencedTexts.push(res.cleanText)
   }
 
-  // Check inline args text
-  const joinedArgs = args.join(' ')
+  // Check inline args text (local path flag values excluded)
+  const joinedArgs = inlineArgs.join(' ')
   const argScan = scanSecretsAndPII(joinedArgs, {
     piiStrictness: config?.piiStrictness,
     allowedEmailDomains: config?.allowedEmailDomains,
@@ -362,6 +389,7 @@ export function evaluateArgv(binary, argv, { cwd = process.cwd(), homeDir = os.h
       action: 'deny',
       layer: cls.isMemoryWrite ? 'L5-memory' : 'L3-egress',
       surface: cls.surface,
+      matchSource: cls.isMemoryWrite ? 'bot-memory-write' : 'inline-args',
       ruleIds: argScan.findings.map((f) => f.ruleId),
       reason: `Blocked ${cls.surface} containing sensitive data/PII (${labels}). Redact before sending.`
     }
@@ -381,13 +409,34 @@ export function evaluateArgv(binary, argv, { cwd = process.cwd(), homeDir = os.h
         action: 'deny',
         layer: cls.isMemoryWrite ? 'L5-memory' : 'L3-egress',
         surface: cls.surface,
+        matchSource: cls.isMemoryWrite ? 'bot-memory-write' : 'stdin',
         ruleIds: stdinScan.findings.map((f) => f.ruleId),
         reason: `Blocked ${cls.surface} stdin payload containing sensitive data/PII (${labels}).`
       }
     }
   }
 
-  return { action: 'allow', layer: cls.isMemoryWrite ? 'L5-memory' : 'L3-egress', surface: cls.surface, ruleIds: [], reason: '' }
+  if (!cls.isMemoryWrite) {
+    const combined = [joinedArgs, ...cleanReferencedTexts, stdinText].filter(Boolean).join('\n')
+    const urlMatches = combined.match(RE_COUNT_URL)
+    return {
+      action: 'allow',
+      layer: 'L3-egress',
+      surface: cls.surface,
+      matchSource: fileArgs.length > 0 ? 'referenced-file' : stdinText ? 'stdin' : 'inline-args',
+      ruleIds: [],
+      reason: '',
+      isOutboundEgress: true,
+      nearMisses: inspectNearMisses(combined),
+      egressMeta: {
+        chars: Array.from(combined).length,
+        urls: urlMatches ? urlMatches.length : 0,
+        files: fileArgs.length
+      }
+    }
+  }
+
+  return { action: 'allow', layer: 'L5-memory', surface: cls.surface, ruleIds: [], reason: '' }
 }
 
 const FILE_READ_COMMANDS = new Set([
@@ -407,6 +456,7 @@ export function evaluateCommand(commandLine, { cwd = process.cwd(), homeDir = os
       action: 'deny',
       layer: 'L2-secret-access',
       surface: 'shell',
+      matchSource: 'sensitive-path',
       ruleIds: ['CLI-KEYCHAIN-DUMP'],
       reason: 'Blocked macOS Keychain credential extraction command.'
     }
@@ -416,6 +466,7 @@ export function evaluateCommand(commandLine, { cwd = process.cwd(), homeDir = os
       action: 'deny',
       layer: 'L2-secret-access',
       surface: 'shell',
+      matchSource: 'sensitive-path',
       ruleIds: ['CLI-TOKEN-DUMP'],
       reason: 'Blocked CLI auth token extraction command.'
     }
@@ -427,6 +478,7 @@ export function evaluateCommand(commandLine, { cwd = process.cwd(), homeDir = os
       action: 'deny',
       layer: 'L3-egress',
       surface: 'shell',
+      matchSource: 'cli-exfil-pipe',
       ruleIds: ['CLI-ENV-EXFIL'],
       reason: 'Blocked environment variable dump piped to network, encoder, or file.'
     }
@@ -438,6 +490,7 @@ export function evaluateCommand(commandLine, { cwd = process.cwd(), homeDir = os
       action: 'deny',
       layer: 'L3-egress',
       surface: 'shell',
+      matchSource: 'cli-exfil-pipe',
       ruleIds: ['CLI-DNS-EXFIL'],
       reason: 'Blocked suspected DNS exfiltration with dynamic command substitution.'
     }
@@ -449,6 +502,7 @@ export function evaluateCommand(commandLine, { cwd = process.cwd(), homeDir = os
       action: 'deny',
       layer: 'L3-egress',
       surface: 'shell',
+      matchSource: 'cli-exfil-pipe',
       ruleIds: ['CLI-ENCODED-EXFIL'],
       reason: 'Blocked encoded data piped to network utility.'
     }
@@ -457,6 +511,7 @@ export function evaluateCommand(commandLine, { cwd = process.cwd(), homeDir = os
   // 5. Tokenize and inspect every command segment
   const tokens = tokenizeCommand(cmd)
   const segments = splitSegments(tokens)
+  let allowedEgress = null
 
   for (const rawSeg of segments) {
     const seg = stripLeadingEnvAssignments(rawSeg)
@@ -473,6 +528,7 @@ export function evaluateCommand(commandLine, { cwd = process.cwd(), homeDir = os
             action: 'deny',
             layer: 'L2-secret-access',
             surface: 'shell',
+            matchSource: 'sensitive-path',
             ruleIds: [check.ruleId || 'PATH-CREDENTIAL-FILE'],
             reason: `Blocked shell redirection from sensitive file: ${check.reason}`
           }
@@ -491,6 +547,7 @@ export function evaluateCommand(commandLine, { cwd = process.cwd(), homeDir = os
             action: 'deny',
             layer: 'L5-memory',
             surface: 'bot-memory',
+            matchSource: 'bot-memory-write',
             ruleIds: scan.findings.map((f) => f.ruleId),
             reason: `Blocked writing sensitive data/PII into bot memory (${path.basename(seg[i + 1])}).`
           }
@@ -501,6 +558,21 @@ export function evaluateCommand(commandLine, { cwd = process.cwd(), homeDir = os
     // Check outbound commands (orca, gh, curl, wget, nc, scp, rsync, ssh)
     const argvRes = evaluateArgv(bin, args, { cwd, homeDir, config, lockedDown })
     if (argvRes.action !== 'allow') return argvRes
+    if (argvRes.isOutboundEgress) {
+      if (!allowedEgress) {
+        allowedEgress = { ...argvRes, nearMisses: [...(argvRes.nearMisses || [])] }
+      } else {
+        allowedEgress = {
+          ...argvRes,
+          nearMisses: [...new Set([...allowedEgress.nearMisses, ...(argvRes.nearMisses || [])])],
+          egressMeta: {
+            chars: (allowedEgress.egressMeta?.chars || 0) + (argvRes.egressMeta?.chars || 0),
+            urls: (allowedEgress.egressMeta?.urls || 0) + (argvRes.egressMeta?.urls || 0),
+            files: (allowedEgress.egressMeta?.files || 0) + (argvRes.egressMeta?.files || 0)
+          }
+        }
+      }
+    }
 
     // Check sensitive file access in shell read/copy/archive commands
     if (FILE_READ_COMMANDS.has(bin)) {
@@ -522,6 +594,7 @@ export function evaluateCommand(commandLine, { cwd = process.cwd(), homeDir = os
               action: 'deny',
               layer: 'L2-secret-access',
               surface: 'shell',
+              matchSource: 'sensitive-path',
               ruleIds: [check.ruleId || 'PATH-CREDENTIAL-FILE'],
               reason: `Blocked access to sensitive file via ${bin}: ${check.reason}`
             }
@@ -540,6 +613,7 @@ export function evaluateCommand(commandLine, { cwd = process.cwd(), homeDir = os
             action: 'deny',
             layer: 'L2-secret-access',
             surface: 'shell',
+            matchSource: 'sensitive-path',
             ruleIds: ['CLI-INLINE-SECRET-READ'],
             reason: `Blocked inline ${bin} snippet referencing a sensitive credential path.`
           }
@@ -548,5 +622,6 @@ export function evaluateCommand(commandLine, { cwd = process.cwd(), homeDir = os
     }
   }
 
+  if (allowedEgress) return allowedEgress
   return { action: 'allow', layer: 'L2-shell', surface: 'shell', ruleIds: [], reason: '' }
 }

@@ -34,6 +34,7 @@ export interface PathCheckResult {
 
 export declare const DEFAULT_ALLOWED_EMAIL_DOMAINS: string[]
 export declare function scanSecretsAndPII(rawText: string, options?: ScanOptions): ScanResult
+export declare function inspectNearMisses(rawText: string): string[]
 export declare function checkSensitivePath(targetPath: string, cwd?: string, homeDir?: string): PathCheckResult
 export declare function isBotMemoryPath(targetPath: string, homeDir?: string): boolean
 export declare function luhnValid(raw: string): boolean

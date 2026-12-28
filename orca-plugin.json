@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "bot-guard",
   "name": "Bot Guard — DLP & PII Defense",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Multi-layer confidential data (DLP) and personal information (PII) defense-in-depth for all current and future Orca bots (native Rust engine).",
   "author": {
     "name": "muratataturo",
@@ -19,10 +19,18 @@
   "pluginApi": 1,
   "main": "src/worker.ts",
   "capabilities": [
-    { "kind": "workspace:read" },
-    { "kind": "notifications:show" },
-    { "kind": "storage:own" },
-    { "kind": "settings:own" }
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "notifications:show"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    }
   ],
   "contributes": {
     "panels": [
