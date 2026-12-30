@@ -23,13 +23,13 @@ const MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024
 
 export const NATIVE_RELEASE_TAG = 'native-v0.5.3'
 
-// Per-target SHA-256 digests of immutable native-v0.5.2 GitHub Release tarballs.
+// Per-target SHA-256 digests of immutable native-v0.5.3 GitHub Release tarballs.
 // Verified fail-closed before extracting or executing any downloaded binary.
 export const RELEASE_ARCHIVE_SHA256 = Object.freeze({
-  'aarch64-apple-darwin': '61f0a4cc5871ff3b20e8db6444464ec43de9cb0d8ae23067ae9634ef4f3480fd',
-  'x86_64-apple-darwin': 'a610630ea01873a28d589f595b3329a816741b005cabdc18bdde63b57707c22b',
-  'x86_64-unknown-linux-gnu': '98d48120472b4deca64a570e1e22587f9cb2818d545fe07d1a1d481103686b75',
-  'aarch64-unknown-linux-gnu': 'd2037856af0cdd3f24ebb02cf2c91b8c00213f5427c9cbfbcceee0261b7510f9'
+  'aarch64-apple-darwin': 'b1749603ccea1b595e12634e75d4c19ee4a263d631ae08ba5cf6f893f5155ff3',
+  'x86_64-apple-darwin': '5bc281772d9c05694f79d22650bb261c984f37b334df03ef77eccd5616ae181a',
+  'x86_64-unknown-linux-gnu': 'dd48da26ecf9afa9abe6840196d6859ee5d87e6e94784dd8edccee44cacf4ff2',
+  'aarch64-unknown-linux-gnu': '33d0a20a77cf78697d94abe6886036fef8fce64f4f2da3d05b9837e2f0ce0381'
 })
 
 export const HOST_TARGET_PATHS_DISCLOSURE = [
