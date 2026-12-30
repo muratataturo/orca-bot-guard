@@ -56,8 +56,6 @@ impl CommandDecision {
 struct CmdPatterns {
     keychain: Regex,
     token_dump: Regex,
-    env_cmd: Regex,
-    env_pipe: Regex,
     dns_cmd: Regex,
     enc_cmd: Regex,
     enc_pipe: Regex,
@@ -72,8 +70,6 @@ fn patterns() -> &'static CmdPatterns {
     P.get_or_init(|| CmdPatterns {
         keychain: Regex::new(r"(?i)\bsecurity\s+find-(?:generic|internet)-password\b").unwrap(),
         token_dump: Regex::new(r"(?i)\b(?:gh\s+auth\s+token|gcloud\s+auth\s+print-(?:access|identity)-token)\b").unwrap(),
-        env_cmd: Regex::new(r"\b(?:printenv|env|export\s+-p)\b").unwrap(),
-        env_pipe: Regex::new(r"(?i)\|\s*(?:curl|wget|nc|netcat|base64|xxd|python|node|orca|gh)\b|>\s*[^\s]+").unwrap(),
         dns_cmd: Regex::new(r"\b(?:nslookup|dig|host)\b").unwrap(),
         enc_cmd: Regex::new(r"\b(?:base64|xxd|openssl\s+enc)\b").unwrap(),
         enc_pipe: Regex::new(r"(?i)\|\s*(?:curl|wget|nc|netcat|ncat)\b").unwrap(),
@@ -151,21 +147,567 @@ pub fn tokenize_command(cmd: &str) -> Vec<String> {
     tokens
 }
 
-fn split_segments(tokens: &[String]) -> Vec<&[String]> {
-    let mut segs = Vec::new();
-    let mut start = 0;
-    for (i, tok) in tokens.iter().enumerate() {
-        if matches!(tok.as_str(), "|" | "||" | "&&" | ";") {
-            if i > start {
-                segs.push(&tokens[start..i]);
+struct HereDocSpec {
+    delim: String,
+    strip_tabs: bool,
+}
+
+fn tokenize_pipelines(cmd: &str) -> Vec<Vec<Vec<String>>> {
+    let mut pipelines: Vec<Vec<Vec<String>>> = Vec::new();
+    let mut cur_pipeline: Vec<Vec<String>> = Vec::new();
+    let mut cur_stage: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut token_started = false;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut expect_heredoc = false;
+    let mut heredoc_strip_tabs = false;
+    let mut pending_heredocs: Vec<HereDocSpec> = Vec::new();
+
+    let flush_cur = |cur: &mut String,
+                     token_started: &mut bool,
+                     expect_heredoc: &mut bool,
+                     heredoc_strip_tabs: &mut bool,
+                     pending_heredocs: &mut Vec<HereDocSpec>,
+                     cur_stage: &mut Vec<String>| {
+        if !*token_started && cur.is_empty() {
+            return;
+        }
+        let tok = std::mem::take(cur);
+        *token_started = false;
+        if *expect_heredoc {
+            pending_heredocs.push(HereDocSpec {
+                delim: tok.clone(),
+                strip_tabs: *heredoc_strip_tabs,
+            });
+            *expect_heredoc = false;
+            *heredoc_strip_tabs = false;
+        }
+        cur_stage.push(tok);
+    };
+
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut i = 0;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if escaped {
+            cur.push(ch);
+            token_started = true;
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            token_started = true;
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                cur.push(ch);
             }
-            start = i + 1;
+            i += 1;
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            token_started = true;
+            quote = Some(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '\n' {
+            flush_cur(
+                &mut cur,
+                &mut token_started,
+                &mut expect_heredoc,
+                &mut heredoc_strip_tabs,
+                &mut pending_heredocs,
+                &mut cur_stage,
+            );
+            expect_heredoc = false;
+            heredoc_strip_tabs = false;
+            if !pending_heredocs.is_empty() {
+                let mut j = i + 1;
+                while !pending_heredocs.is_empty() && j < chars.len() {
+                    let mut line_end = j;
+                    while line_end < chars.len() && chars[line_end] != '\n' {
+                        line_end += 1;
+                    }
+                    let mut end_trim = line_end;
+                    if end_trim > j && chars[end_trim - 1] == '\r' {
+                        end_trim -= 1;
+                    }
+                    let start_trim = if pending_heredocs[0].strip_tabs {
+                        let mut s = j;
+                        while s < end_trim && chars[s] == '\t' {
+                            s += 1;
+                        }
+                        s
+                    } else {
+                        j
+                    };
+                    let line: String = chars[start_trim..end_trim].iter().collect();
+                    if line == pending_heredocs[0].delim {
+                        pending_heredocs.remove(0);
+                    }
+                    j = if line_end < chars.len() {
+                        line_end + 1
+                    } else {
+                        chars.len()
+                    };
+                }
+                i = j;
+            } else {
+                i += 1;
+            }
+            if !cur_stage.is_empty() {
+                cur_pipeline.push(std::mem::take(&mut cur_stage));
+            }
+            if !cur_pipeline.is_empty() {
+                pipelines.push(std::mem::take(&mut cur_pipeline));
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            flush_cur(
+                &mut cur,
+                &mut token_started,
+                &mut expect_heredoc,
+                &mut heredoc_strip_tabs,
+                &mut pending_heredocs,
+                &mut cur_stage,
+            );
+            i += 1;
+            continue;
+        }
+        if ch == '<' {
+            flush_cur(
+                &mut cur,
+                &mut token_started,
+                &mut expect_heredoc,
+                &mut heredoc_strip_tabs,
+                &mut pending_heredocs,
+                &mut cur_stage,
+            );
+            if i + 1 < chars.len() && chars[i + 1] == '<' {
+                if i + 2 < chars.len() && chars[i + 2] == '<' {
+                    cur_stage.push("<<<".to_string());
+                    i += 3;
+                } else if i + 2 < chars.len() && chars[i + 2] == '-' {
+                    cur_stage.push("<<-".to_string());
+                    expect_heredoc = true;
+                    heredoc_strip_tabs = true;
+                    i += 3;
+                } else {
+                    cur_stage.push("<<".to_string());
+                    expect_heredoc = true;
+                    heredoc_strip_tabs = false;
+                    i += 2;
+                }
+            } else {
+                cur_stage.push("<".to_string());
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '>' {
+            flush_cur(
+                &mut cur,
+                &mut token_started,
+                &mut expect_heredoc,
+                &mut heredoc_strip_tabs,
+                &mut pending_heredocs,
+                &mut cur_stage,
+            );
+            if i + 1 < chars.len() && chars[i + 1] == '>' {
+                cur_stage.push(">>".to_string());
+                i += 2;
+            } else {
+                cur_stage.push(">".to_string());
+                i += 1;
+            }
+            continue;
+        }
+        if ch == ';' {
+            flush_cur(
+                &mut cur,
+                &mut token_started,
+                &mut expect_heredoc,
+                &mut heredoc_strip_tabs,
+                &mut pending_heredocs,
+                &mut cur_stage,
+            );
+            if !cur_stage.is_empty() {
+                cur_pipeline.push(std::mem::take(&mut cur_stage));
+            }
+            if !cur_pipeline.is_empty() {
+                pipelines.push(std::mem::take(&mut cur_pipeline));
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '|' {
+            flush_cur(
+                &mut cur,
+                &mut token_started,
+                &mut expect_heredoc,
+                &mut heredoc_strip_tabs,
+                &mut pending_heredocs,
+                &mut cur_stage,
+            );
+            if i + 1 < chars.len() && chars[i + 1] == '|' {
+                if !cur_stage.is_empty() {
+                    cur_pipeline.push(std::mem::take(&mut cur_stage));
+                }
+                if !cur_pipeline.is_empty() {
+                    pipelines.push(std::mem::take(&mut cur_pipeline));
+                }
+                i += 2;
+            } else {
+                if !cur_stage.is_empty() {
+                    cur_pipeline.push(std::mem::take(&mut cur_stage));
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '&' {
+            if i + 1 < chars.len() && chars[i + 1] == '&' {
+                flush_cur(
+                    &mut cur,
+                    &mut token_started,
+                    &mut expect_heredoc,
+                    &mut heredoc_strip_tabs,
+                    &mut pending_heredocs,
+                    &mut cur_stage,
+                );
+                if !cur_stage.is_empty() {
+                    cur_pipeline.push(std::mem::take(&mut cur_stage));
+                }
+                if !cur_pipeline.is_empty() {
+                    pipelines.push(std::mem::take(&mut cur_pipeline));
+                }
+                i += 2;
+            } else {
+                let last_is_redir = matches!(
+                    cur_stage.last().map(String::as_str),
+                    Some(">") | Some("<")
+                );
+                let next_is_gt = i + 1 < chars.len() && chars[i + 1] == '>';
+                if (!token_started && cur.is_empty() && last_is_redir) || next_is_gt {
+                    flush_cur(
+                        &mut cur,
+                        &mut token_started,
+                        &mut expect_heredoc,
+                        &mut heredoc_strip_tabs,
+                        &mut pending_heredocs,
+                        &mut cur_stage,
+                    );
+                    cur_stage.push("&".to_string());
+                } else {
+                    flush_cur(
+                        &mut cur,
+                        &mut token_started,
+                        &mut expect_heredoc,
+                        &mut heredoc_strip_tabs,
+                        &mut pending_heredocs,
+                        &mut cur_stage,
+                    );
+                    if !cur_stage.is_empty() {
+                        cur_pipeline.push(std::mem::take(&mut cur_stage));
+                    }
+                    if !cur_pipeline.is_empty() {
+                        pipelines.push(std::mem::take(&mut cur_pipeline));
+                    }
+                }
+                i += 1;
+            }
+            continue;
+        }
+        cur.push(ch);
+        token_started = true;
+        i += 1;
+    }
+
+    flush_cur(
+        &mut cur,
+        &mut token_started,
+        &mut expect_heredoc,
+        &mut heredoc_strip_tabs,
+        &mut pending_heredocs,
+        &mut cur_stage,
+    );
+    if !cur_stage.is_empty() {
+        cur_pipeline.push(cur_stage);
+    }
+    if !cur_pipeline.is_empty() {
+        pipelines.push(cur_pipeline);
+    }
+    pipelines
+}
+
+fn is_redir_op(tok: &str) -> bool {
+    matches!(tok, "<" | ">" | ">>" | "<<" | "<<-" | "<<<")
+}
+
+fn is_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_redir_start(tokens: &[String], idx: usize) -> bool {
+    let Some(tok) = tokens.get(idx) else {
+        return false;
+    };
+    if is_redir_op(tok) {
+        return true;
+    }
+    let next = tokens.get(idx + 1).map(String::as_str).unwrap_or("");
+    if tok == "&" && matches!(next, ">" | ">>") {
+        return true;
+    }
+    if is_digits(tok) && matches!(next, "<" | ">" | ">>") {
+        return true;
+    }
+    false
+}
+
+struct UnwrappedStage<'a> {
+    bin: String,
+    args: &'a [String],
+    is_bare_env: bool,
+}
+
+fn is_env_value_flag(tok: &str) -> bool {
+    matches!(
+        tok,
+        "-u" | "--unset" | "-C" | "--chdir" | "-S" | "--split-string"
+    )
+}
+
+fn is_env_exfil_sink(bin: &str) -> bool {
+    matches!(
+        bin,
+        "curl"
+            | "wget"
+            | "nc"
+            | "netcat"
+            | "ncat"
+            | "orca"
+            | "gh"
+            | "base64"
+            | "xxd"
+            | "hexdump"
+            | "od"
+            | "openssl"
+            | "python"
+            | "python3"
+            | "node"
+            | "ruby"
+            | "perl"
+            | "tee"
+            | "scp"
+            | "rsync"
+            | "ssh"
+            | "sftp"
+            | "sh"
+            | "bash"
+            | "zsh"
+    )
+}
+
+fn is_orca_routing_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--id"
+            | "--for"
+            | "--chat"
+            | "--run"
+            | "--from"
+            | "--thread-id"
+            | "--task-id"
+            | "--dispatch-id"
+            | "--retry-request"
+            | "--environment"
+            | "--on"
+            | "--on-client"
+            | "--thread-ts"
+    )
+}
+
+fn unwrap_command_stage(stage: &[String]) -> Option<UnwrappedStage<'_>> {
+    let env_pat = &patterns().env_assign;
+    let mut idx = 0;
+    while idx < stage.len() && !stage[idx].is_empty() && stage[idx].chars().all(|c| c == '(') {
+        idx += 1;
+    }
+    while idx < stage.len() {
+        while idx < stage.len() && !is_redir_start(stage, idx) {
+            let cleaned = stage[idx].trim_start_matches('(');
+            if env_pat.is_match(cleaned) {
+                idx += 1;
+                continue;
+            }
+            break;
+        }
+        if idx >= stage.len() || is_redir_start(stage, idx) {
+            return None;
+        }
+        let cleaned_cmd = stage[idx].trim_start_matches('(').trim_end_matches(')');
+        let bin = base_cmd_name(cleaned_cmd);
+        if bin.is_empty() {
+            return None;
+        }
+        if bin != "env" {
+            return Some(UnwrappedStage {
+                bin,
+                args: &stage[idx + 1..],
+                is_bare_env: false,
+            });
+        }
+        let mut j = idx + 1;
+        while j < stage.len() && !is_redir_start(stage, j) {
+            let t = stage[j].trim_end_matches(')');
+            if t == "--" {
+                j += 1;
+                break;
+            }
+            if is_env_value_flag(t) {
+                j += if j + 1 < stage.len() && !is_redir_start(stage, j + 1) {
+                    2
+                } else {
+                    1
+                };
+                continue;
+            }
+            if t.starts_with('-') || env_pat.is_match(t) {
+                j += 1;
+                continue;
+            }
+            break;
+        }
+        if j >= stage.len() || is_redir_start(stage, j) {
+            return Some(UnwrappedStage {
+                bin: "env".to_string(),
+                args: &stage[idx + 1..],
+                is_bare_env: true,
+            });
+        }
+        idx = j;
+    }
+    None
+}
+
+fn collect_non_redir_args<'a>(args: &'a [String]) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < args.len() {
+        let tok = args[k].as_str();
+        if is_redir_op(tok) {
+            k += 1;
+            if args.get(k).map(String::as_str) == Some("&") {
+                k += 2;
+            } else {
+                k += 1;
+            }
+            continue;
+        }
+        let next = args.get(k + 1).map(String::as_str).unwrap_or("");
+        if (tok == "&" && matches!(next, ">" | ">>"))
+            || (is_digits(tok) && matches!(next, "<" | ">" | ">>"))
+        {
+            k += 2;
+            if args.get(k).map(String::as_str) == Some("&") {
+                k += 2;
+            } else {
+                k += 1;
+            }
+            continue;
+        }
+        out.push(tok);
+        k += 1;
+    }
+    out
+}
+
+fn has_env_exfil(pipelines: &[Vec<Vec<String>>]) -> bool {
+    for pipeline in pipelines {
+        for (s_idx, stage) in pipeline.iter().enumerate() {
+            let Some(u) = unwrap_command_stage(stage) else {
+                continue;
+            };
+            let mut is_env_dump = u.is_bare_env || u.bin == "printenv";
+            if !is_env_dump && u.bin == "export" {
+                let non_redir = collect_non_redir_args(u.args);
+                is_env_dump = non_redir.is_empty() || non_redir.contains(&"-p");
+            }
+            if !is_env_dump {
+                continue;
+            }
+            for downstream in &pipeline[s_idx + 1..] {
+                if let Some(sink) = unwrap_command_stage(downstream) {
+                    if is_env_exfil_sink(&sink.bin) {
+                        return true;
+                    }
+                }
+            }
+            for (r, tok) in stage.iter().enumerate() {
+                if tok != ">" && tok != ">>" {
+                    continue;
+                }
+                if r > 0 && stage[r - 1] == "2" {
+                    continue;
+                }
+                let next_tok = stage
+                    .get(r + 1)
+                    .map(|s| s.trim_end_matches(')'))
+                    .unwrap_or("");
+                if next_tok.is_empty() || next_tok == "&" || next_tok == "/dev/null" {
+                    continue;
+                }
+                return true;
+            }
         }
     }
-    if start < tokens.len() {
-        segs.push(&tokens[start..]);
+    false
+}
+
+fn filter_near_miss_inline_args(bin: &str, inline_args: &[String]) -> Vec<String> {
+    if bin != "orca" {
+        return inline_args.to_vec();
     }
-    segs
+    let sub1 = inline_args.first().map(|s| s.to_lowercase()).unwrap_or_default();
+    let sub2 = inline_args.get(1).map(|s| s.to_lowercase()).unwrap_or_default();
+    let sub3 = inline_args.get(2).map(|s| s.to_lowercase()).unwrap_or_default();
+    let is_orch = sub1 == "orchestration";
+    let is_item_comment = sub1 == "bot" && sub2 == "item" && sub3 == "comment";
+    let mut out = Vec::with_capacity(inline_args.len());
+    let mut i = 0;
+    while i < inline_args.len() {
+        let tok = &inline_args[i];
+        if is_item_comment && i == 3 && !tok.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        let eq = tok.find('=');
+        let flag_name = match eq {
+            Some(pos) if pos > 0 => &tok[..pos],
+            _ => tok.as_str(),
+        };
+        if is_orca_routing_flag(flag_name) || (is_orch && flag_name == "--to") {
+            if eq.is_none() && i + 1 < inline_args.len() {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        out.push(tok.clone());
+        i += 1;
+    }
+    out
 }
 
 fn base_cmd_name(tok: &str) -> String {
@@ -182,15 +724,6 @@ fn base_cmd_name(tok: &str) -> String {
         .file_name()
         .map(|s| s.to_string_lossy().to_lowercase())
         .unwrap_or_default()
-}
-
-fn strip_leading_env(seg: &[String]) -> &[String] {
-    let pat = &patterns().env_assign;
-    let mut i = 0;
-    while i < seg.len() && pat.is_match(&seg[i]) {
-        i += 1;
-    }
-    &seg[i..]
 }
 
 struct FileArg {
@@ -704,6 +1237,18 @@ pub fn evaluate_argv(
             parts.push(stdin_text);
         }
         let combined = parts.join("\n");
+        let nm_inline = filter_near_miss_inline_args(&bin, &inline_args).join(" ");
+        let mut nm_parts: Vec<&str> = Vec::new();
+        if !nm_inline.is_empty() {
+            nm_parts.push(&nm_inline);
+        }
+        for t in &clean_texts {
+            nm_parts.push(t.as_str());
+        }
+        if !stdin_text.is_empty() {
+            nm_parts.push(stdin_text);
+        }
+        let nm_combined = nm_parts.join("\n");
         let urls = patterns().count_url.find_iter(&combined).count();
         let src = if !file_args.is_empty() {
             "referenced-file"
@@ -720,7 +1265,7 @@ pub fn evaluate_argv(
             rule_ids: Vec::new(),
             reason: String::new(),
             is_outbound_egress: true,
-            near_misses: inspect_near_misses(&combined),
+            near_misses: inspect_near_misses(&nm_combined),
             egress_meta: Some(EgressMeta {
                 chars: combined.chars().count(),
                 urls,
@@ -807,7 +1352,8 @@ pub fn evaluate_command(
             "Blocked CLI auth token extraction command.".to_string(),
         );
     }
-    if pat.env_cmd.is_match(cmd) && pat.env_pipe.is_match(cmd) {
+    let pipelines = tokenize_pipelines(cmd);
+    if has_env_exfil(&pipelines) {
         return CommandDecision::deny(
             "L3-egress",
             "shell",
@@ -835,146 +1381,149 @@ pub fn evaluate_command(
         );
     }
 
-    let tokens = tokenize_command(cmd);
-    let segments = split_segments(&tokens);
     let mut allowed_egress: Option<CommandDecision> = None;
 
-    for raw_seg in segments {
-        let seg = strip_leading_env(raw_seg);
-        if seg.is_empty() {
-            continue;
-        }
-        let bin = base_cmd_name(&seg[0]);
-        let args = &seg[1..];
+    for pipeline in &pipelines {
+        for raw_seg in pipeline {
+            if raw_seg.is_empty() {
+                continue;
+            }
 
-        // Redirection checks
-        for i in 0..seg.len() {
-            if seg[i] == "<" {
-                if let Some(next) = seg.get(i + 1) {
-                    let check = check_sensitive_path(next, cwd, home_dir);
-                    if check.sensitive {
-                        return CommandDecision::deny(
-                            "L2-secret-access",
-                            "shell",
-                            "sensitive-path",
-                            vec![check.rule_id.unwrap_or_else(|| "PATH-CREDENTIAL-FILE".to_string())],
-                            format!(
-                                "Blocked shell redirection from sensitive file: {}",
-                                check.reason.unwrap_or_default()
-                            ),
-                        );
+            // Redirection checks
+            for i in 0..raw_seg.len() {
+                if raw_seg[i] == "<" {
+                    if let Some(next) = raw_seg.get(i + 1) {
+                        let check = check_sensitive_path(next, cwd, home_dir);
+                        if check.sensitive {
+                            return CommandDecision::deny(
+                                "L2-secret-access",
+                                "shell",
+                                "sensitive-path",
+                                vec![check.rule_id.unwrap_or_else(|| "PATH-CREDENTIAL-FILE".to_string())],
+                                format!(
+                                    "Blocked shell redirection from sensitive file: {}",
+                                    check.reason.unwrap_or_default()
+                                ),
+                            );
+                        }
+                    }
+                }
+                if raw_seg[i] == ">" || raw_seg[i] == ">>" {
+                    if let Some(next) = raw_seg.get(i + 1) {
+                        if is_bot_memory_path(next, home_dir) {
+                            let scan_opts = ScanOptions {
+                                check_injection: false,
+                                ..opts.clone()
+                            };
+                            let scan = scan_secrets_and_pii(cmd, &scan_opts);
+                            if scan.has_secret || scan.has_pii || scan.has_exfil {
+                                let base = Path::new(next)
+                                    .file_name()
+                                    .map(|s| s.to_string_lossy().to_string())
+                                    .unwrap_or_default();
+                                return CommandDecision::deny(
+                                    "L5-memory",
+                                    "bot-memory",
+                                    "bot-memory-write",
+                                    scan.findings.into_iter().map(|f| f.rule_id).collect(),
+                                    format!("Blocked writing sensitive data/PII into bot memory ({}).", base),
+                                );
+                            }
+                        }
                     }
                 }
             }
-            if seg[i] == ">" || seg[i] == ">>" {
-                if let Some(next) = seg.get(i + 1) {
-                    if is_bot_memory_path(next, home_dir) {
-                        let scan_opts = ScanOptions {
-                            check_injection: false,
-                            ..opts.clone()
-                        };
-                        let scan = scan_secrets_and_pii(cmd, &scan_opts);
-                        if scan.has_secret || scan.has_pii || scan.has_exfil {
-                            let base = Path::new(next)
-                                .file_name()
-                                .map(|s| s.to_string_lossy().to_string())
-                                .unwrap_or_default();
+
+            let Some(unwrapped) = unwrap_command_stage(raw_seg) else {
+                continue;
+            };
+            let bin = unwrapped.bin;
+            let args = unwrapped.args;
+
+            // Outbound connector & CLI command check
+            let argv_res = evaluate_argv(&bin, args, cwd, home_dir, "", opts, locked_down);
+            if argv_res.action != "allow" {
+                return argv_res;
+            }
+            if argv_res.is_outbound_egress {
+                if let Some(prev) = allowed_egress.as_mut() {
+                    prev.surface = argv_res.surface;
+                    prev.match_source = argv_res.match_source;
+                    for nm in argv_res.near_misses {
+                        if !prev.near_misses.contains(&nm) {
+                            prev.near_misses.push(nm);
+                        }
+                    }
+                    if let Some(m2) = argv_res.egress_meta {
+                        let m1 = prev.egress_meta.get_or_insert(EgressMeta {
+                            chars: 0,
+                            urls: 0,
+                            files: 0,
+                        });
+                        m1.chars += m2.chars;
+                        m1.urls += m2.urls;
+                        m1.files += m2.files;
+                    }
+                } else {
+                    allowed_egress = Some(argv_res);
+                }
+            }
+
+            // File read command checks
+            if is_file_read_cmd(&bin) {
+                for tok in args {
+                    if tok.is_empty() || matches!(tok.as_str(), "-" | "<" | ">" | ">>" | "&") {
+                        continue;
+                    }
+                    let mut candidates: Vec<&str> = Vec::new();
+                    if tok.starts_with('-') {
+                        if let Some(eq) = tok.find('=') {
+                            candidates.push(&tok[eq + 1..]);
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        candidates.push(tok.as_str());
+                    }
+                    for c in candidates {
+                        let cleaned = c.strip_prefix('@').unwrap_or(c);
+                        if cleaned.is_empty() {
+                            continue;
+                        }
+                        let check = check_sensitive_path(cleaned, cwd, home_dir);
+                        if check.sensitive {
                             return CommandDecision::deny(
-                                "L5-memory",
-                                "bot-memory",
-                                "bot-memory-write",
-                                scan.findings.into_iter().map(|f| f.rule_id).collect(),
-                                format!("Blocked writing sensitive data/PII into bot memory ({}).", base),
+                                "L2-secret-access",
+                                "shell",
+                                "sensitive-path",
+                                vec![check.rule_id.unwrap_or_else(|| "PATH-CREDENTIAL-FILE".to_string())],
+                                format!(
+                                    "Blocked access to sensitive file via {}: {}",
+                                    bin,
+                                    check.reason.unwrap_or_default()
+                                ),
                             );
                         }
                     }
                 }
             }
-        }
 
-        // Outbound connector & CLI command check
-        let argv_res = evaluate_argv(&bin, args, cwd, home_dir, "", opts, locked_down);
-        if argv_res.action != "allow" {
-            return argv_res;
-        }
-        if argv_res.is_outbound_egress {
-            if let Some(prev) = allowed_egress.as_mut() {
-                prev.surface = argv_res.surface;
-                prev.match_source = argv_res.match_source;
-                for nm in argv_res.near_misses {
-                    if !prev.near_misses.contains(&nm) {
-                        prev.near_misses.push(nm);
-                    }
-                }
-                if let Some(m2) = argv_res.egress_meta {
-                    let m1 = prev.egress_meta.get_or_insert(EgressMeta {
-                        chars: 0,
-                        urls: 0,
-                        files: 0,
-                    });
-                    m1.chars += m2.chars;
-                    m1.urls += m2.urls;
-                    m1.files += m2.files;
-                }
-            } else {
-                allowed_egress = Some(argv_res);
-            }
-        }
-
-        // File read command checks
-        if is_file_read_cmd(&bin) {
-            for tok in args {
-                if tok.is_empty() || matches!(tok.as_str(), "-" | "<" | ">" | ">>") {
-                    continue;
-                }
-                let mut candidates: Vec<&str> = Vec::new();
-                if tok.starts_with('-') {
-                    if let Some(eq) = tok.find('=') {
-                        candidates.push(&tok[eq + 1..]);
-                    } else {
-                        continue;
-                    }
-                } else {
-                    candidates.push(tok.as_str());
-                }
-                for c in candidates {
-                    let cleaned = c.strip_prefix('@').unwrap_or(c);
-                    if cleaned.is_empty() {
-                        continue;
-                    }
-                    let check = check_sensitive_path(cleaned, cwd, home_dir);
-                    if check.sensitive {
-                        return CommandDecision::deny(
-                            "L2-secret-access",
-                            "shell",
-                            "sensitive-path",
-                            vec![check.rule_id.unwrap_or_else(|| "PATH-CREDENTIAL-FILE".to_string())],
-                            format!(
-                                "Blocked access to sensitive file via {}: {}",
-                                bin,
-                                check.reason.unwrap_or_default()
-                            ),
-                        );
-                    }
-                }
-            }
-        }
-
-        // Inline interpreter snippets referencing sensitive paths
-        if matches!(
-            bin.as_str(),
-            "python" | "python3" | "node" | "ruby" | "perl" | "bash" | "sh" | "zsh"
-        ) {
-            if let Some(idx) = args.iter().position(|a| a == "-c" || a == "-e") {
-                if let Some(snippet) = args.get(idx + 1) {
-                    if has_inline_secret_path(snippet) {
-                        return CommandDecision::deny(
-                            "L2-secret-access",
-                            "shell",
-                            "sensitive-path",
-                            vec!["CLI-INLINE-SECRET-READ".to_string()],
-                            format!("Blocked inline {} snippet referencing a sensitive credential path.", bin),
-                        );
+            // Inline interpreter snippets referencing sensitive paths
+            if matches!(
+                bin.as_str(),
+                "python" | "python3" | "node" | "ruby" | "perl" | "bash" | "sh" | "zsh"
+            ) {
+                if let Some(idx) = args.iter().position(|a| a == "-c" || a == "-e") {
+                    if let Some(snippet) = args.get(idx + 1) {
+                        if has_inline_secret_path(snippet) {
+                            return CommandDecision::deny(
+                                "L2-secret-access",
+                                "shell",
+                                "sensitive-path",
+                                vec!["CLI-INLINE-SECRET-READ".to_string()],
+                                format!("Blocked inline {} snippet referencing a sensitive credential path.", bin),
+                            );
+                        }
                     }
                 }
             }

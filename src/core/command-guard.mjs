@@ -78,19 +78,307 @@ export function tokenizeCommand(cmd) {
   return tokens
 }
 
-function splitSegments(tokens) {
-  const segments = []
-  let current = []
-  for (const tok of tokens) {
-    if (tok === '|' || tok === '||' || tok === '&&' || tok === ';') {
-      if (current.length > 0) segments.push(current)
-      current = []
-    } else {
-      current.push(tok)
+const ENV_EXFIL_SINKS = new Set([
+  'curl', 'wget', 'nc', 'netcat', 'ncat', 'orca', 'gh', 'base64', 'xxd', 'hexdump',
+  'od', 'openssl', 'python', 'python3', 'node', 'ruby', 'perl', 'tee', 'scp',
+  'rsync', 'ssh', 'sftp', 'sh', 'bash', 'zsh'
+])
+
+const ENV_VALUE_FLAGS = new Set(['-u', '--unset', '-C', '--chdir', '-S', '--split-string'])
+
+const ORCA_ROUTING_FLAGS = new Set([
+  '--id', '--for', '--chat', '--run', '--from', '--thread-id', '--task-id',
+  '--dispatch-id', '--retry-request', '--environment', '--on', '--on-client', '--thread-ts'
+])
+
+function tokenizePipelines(cmd) {
+  const pipelines = []
+  let curPipeline = []
+  let curStage = []
+  let cur = ''
+  let tokenStarted = false
+  let quote = null
+  let escaped = false
+  let expectHereDoc = false
+  let hereDocStripTabs = false
+  const pendingHereDocs = []
+
+  const flushCur = () => {
+    if (!tokenStarted && cur.length === 0) return
+    const tok = cur
+    cur = ''
+    tokenStarted = false
+    if (expectHereDoc) {
+      pendingHereDocs.push({ delim: tok, stripTabs: hereDocStripTabs })
+      expectHereDoc = false
+      hereDocStripTabs = false
+    }
+    curStage.push(tok)
+  }
+
+  const flushStage = () => {
+    flushCur()
+    if (curStage.length > 0) {
+      curPipeline.push(curStage)
+      curStage = []
     }
   }
-  if (current.length > 0) segments.push(current)
-  return segments
+
+  const flushPipeline = () => {
+    flushStage()
+    if (curPipeline.length > 0) {
+      pipelines.push(curPipeline)
+      curPipeline = []
+    }
+  }
+
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i]
+    if (escaped) {
+      cur += ch
+      tokenStarted = true
+      escaped = false
+      continue
+    }
+    if (ch === '\\' && quote !== "'") {
+      tokenStarted = true
+      escaped = true
+      continue
+    }
+    if (quote) {
+      if (ch === quote) quote = null
+      else cur += ch
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      tokenStarted = true
+      quote = ch
+      continue
+    }
+    if (ch === '\n') {
+      flushCur()
+      expectHereDoc = false
+      hereDocStripTabs = false
+      if (pendingHereDocs.length > 0) {
+        let j = i + 1
+        while (pendingHereDocs.length > 0 && j < cmd.length) {
+          let lineEnd = cmd.indexOf('\n', j)
+          if (lineEnd < 0) lineEnd = cmd.length
+          let line = cmd.slice(j, lineEnd)
+          if (line.endsWith('\r')) line = line.slice(0, -1)
+          const hd = pendingHereDocs[0]
+          const cmpLine = hd.stripTabs ? line.replace(/^\t+/, '') : line
+          if (cmpLine === hd.delim) pendingHereDocs.shift()
+          j = lineEnd < cmd.length ? lineEnd + 1 : cmd.length
+        }
+        i = j > 0 ? j - 1 : cmd.length
+      }
+      flushPipeline()
+      continue
+    }
+    if (/\s/.test(ch)) {
+      flushCur()
+      continue
+    }
+    if (ch === '<') {
+      flushCur()
+      if (cmd[i + 1] === '<') {
+        if (cmd[i + 2] === '<') {
+          curStage.push('<<<')
+          i += 2
+        } else if (cmd[i + 2] === '-') {
+          curStage.push('<<-')
+          expectHereDoc = true
+          hereDocStripTabs = true
+          i += 2
+        } else {
+          curStage.push('<<')
+          expectHereDoc = true
+          hereDocStripTabs = false
+          i += 1
+        }
+      } else {
+        curStage.push('<')
+      }
+      continue
+    }
+    if (ch === '>') {
+      flushCur()
+      if (cmd[i + 1] === '>') {
+        curStage.push('>>')
+        i += 1
+      } else {
+        curStage.push('>')
+      }
+      continue
+    }
+    if (ch === ';') {
+      flushPipeline()
+      continue
+    }
+    if (ch === '|') {
+      if (cmd[i + 1] === '|') {
+        flushPipeline()
+        i += 1
+      } else {
+        flushStage()
+      }
+      continue
+    }
+    if (ch === '&') {
+      if (cmd[i + 1] === '&') {
+        flushPipeline()
+        i += 1
+      } else {
+        const lastTok = curStage[curStage.length - 1]
+        if ((!tokenStarted && cur.length === 0 && (lastTok === '>' || lastTok === '<')) || cmd[i + 1] === '>') {
+          flushCur()
+          curStage.push('&')
+        } else {
+          flushPipeline()
+        }
+      }
+      continue
+    }
+    cur += ch
+    tokenStarted = true
+  }
+  flushPipeline()
+  return pipelines
+}
+
+function isRedirStart(tokens, idx) {
+  const tok = tokens[idx]
+  if (!tok) return false
+  if (tok === '<' || tok === '>' || tok === '>>' || tok === '<<' || tok === '<<-' || tok === '<<<') {
+    return true
+  }
+  const next = tokens[idx + 1]
+  if (tok === '&' && (next === '>' || next === '>>')) return true
+  if (/^\d+$/.test(tok) && (next === '<' || next === '>' || next === '>>')) return true
+  return false
+}
+
+function unwrapCommandStage(stage) {
+  let idx = 0
+  while (idx < stage.length && /^\(+$/.test(stage[idx])) idx++
+  while (idx < stage.length) {
+    while (idx < stage.length && !isRedirStart(stage, idx)) {
+      const cleaned = stage[idx].replace(/^\(+/, '')
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(cleaned)) {
+        idx++
+        continue
+      }
+      break
+    }
+    if (idx >= stage.length || isRedirStart(stage, idx)) return null
+    const cleanedCmd = stage[idx].replace(/^\(+/, '').replace(/\)+$/, '')
+    const bin = baseCmdName(cleanedCmd)
+    if (!bin) return null
+    if (bin !== 'env') {
+      return { bin, args: stage.slice(idx + 1), isBareEnv: false }
+    }
+    let j = idx + 1
+    while (j < stage.length && !isRedirStart(stage, j)) {
+      const t = stage[j].replace(/\)+$/, '')
+      if (t === '--') {
+        j++
+        break
+      }
+      if (ENV_VALUE_FLAGS.has(t)) {
+        j += j + 1 < stage.length && !isRedirStart(stage, j + 1) ? 2 : 1
+        continue
+      }
+      if (t.startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) {
+        j++
+        continue
+      }
+      break
+    }
+    if (j >= stage.length || isRedirStart(stage, j)) {
+      return { bin: 'env', args: stage.slice(idx + 1), isBareEnv: true }
+    }
+    idx = j
+  }
+  return null
+}
+
+function collectNonRedirArgs(args) {
+  const out = []
+  let k = 0
+  while (k < args.length) {
+    const tok = args[k]
+    if (tok === '<' || tok === '>' || tok === '>>' || tok === '<<' || tok === '<<-' || tok === '<<<') {
+      k++
+      if (args[k] === '&') k += 2
+      else k += 1
+      continue
+    }
+    const next = args[k + 1]
+    if ((tok === '&' && (next === '>' || next === '>>')) || (/^\d+$/.test(tok) && (next === '<' || next === '>' || next === '>>'))) {
+      k += 2
+      if (args[k] === '&') k += 2
+      else k += 1
+      continue
+    }
+    out.push(tok)
+    k++
+  }
+  return out
+}
+
+function hasEnvExfil(pipelines) {
+  for (const pipeline of pipelines) {
+    for (let sIdx = 0; sIdx < pipeline.length; sIdx++) {
+      const stage = pipeline[sIdx]
+      const u = unwrapCommandStage(stage)
+      if (!u) continue
+      let isEnvDump = u.isBareEnv || u.bin === 'printenv'
+      if (!isEnvDump && u.bin === 'export') {
+        const nonRedir = collectNonRedirArgs(u.args)
+        isEnvDump = nonRedir.length === 0 || nonRedir.includes('-p')
+      }
+      if (!isEnvDump) continue
+
+      for (let m = sIdx + 1; m < pipeline.length; m++) {
+        const sink = unwrapCommandStage(pipeline[m])
+        if (sink && ENV_EXFIL_SINKS.has(sink.bin)) return true
+      }
+
+      for (let r = 0; r < stage.length; r++) {
+        if (stage[r] !== '>' && stage[r] !== '>>') continue
+        if (r > 0 && stage[r - 1] === '2') continue
+        const nextTok = String(stage[r + 1] || '').replace(/\)+$/, '')
+        if (!nextTok || nextTok === '&' || nextTok === '/dev/null') continue
+        return true
+      }
+    }
+  }
+  return false
+}
+
+function filterNearMissInlineArgs(bin, inlineArgs) {
+  if (bin !== 'orca') return inlineArgs
+  const sub1 = (inlineArgs[0] || '').toLowerCase()
+  const sub2 = (inlineArgs[1] || '').toLowerCase()
+  const sub3 = (inlineArgs[2] || '').toLowerCase()
+  const isOrch = sub1 === 'orchestration'
+  const isItemComment = sub1 === 'bot' && sub2 === 'item' && sub3 === 'comment'
+  const out = []
+  for (let i = 0; i < inlineArgs.length; i++) {
+    const tok = inlineArgs[i]
+    if (isItemComment && i === 3 && !tok.startsWith('-')) {
+      continue
+    }
+    const eq = tok.indexOf('=')
+    const flagName = eq > 0 ? tok.slice(0, eq) : tok
+    if (ORCA_ROUTING_FLAGS.has(flagName) || (isOrch && flagName === '--to')) {
+      if (eq < 0 && i + 1 < inlineArgs.length) i++
+      continue
+    }
+    out.push(tok)
+  }
+  return out
 }
 
 function baseCmdName(tok) {
@@ -99,12 +387,6 @@ function baseCmdName(tok) {
   const envDefault = tok.match(/\$\{[A-Z0-9_]+:-([^}]+)\}/)
   const raw = envDefault ? envDefault[1] : tok
   return path.basename(raw).toLowerCase()
-}
-
-function stripLeadingEnvAssignments(seg) {
-  let i = 0
-  while (i < seg.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(seg[i])) i++
-  return seg.slice(i)
 }
 
 function extractFileArgsFromArgv(binary, args) {
@@ -418,6 +700,8 @@ export function evaluateArgv(binary, argv, { cwd = process.cwd(), homeDir = os.h
 
   if (!cls.isMemoryWrite) {
     const combined = [joinedArgs, ...cleanReferencedTexts, stdinText].filter(Boolean).join('\n')
+    const nearMissInlineArgs = filterNearMissInlineArgs(bin, inlineArgs)
+    const nearMissCombined = [nearMissInlineArgs.join(' '), ...cleanReferencedTexts, stdinText].filter(Boolean).join('\n')
     const urlMatches = combined.match(RE_COUNT_URL)
     return {
       action: 'allow',
@@ -427,7 +711,7 @@ export function evaluateArgv(binary, argv, { cwd = process.cwd(), homeDir = os.h
       ruleIds: [],
       reason: '',
       isOutboundEgress: true,
-      nearMisses: inspectNearMisses(combined),
+      nearMisses: inspectNearMisses(nearMissCombined),
       egressMeta: {
         chars: Array.from(combined).length,
         urls: urlMatches ? urlMatches.length : 0,
@@ -472,8 +756,9 @@ export function evaluateCommand(commandLine, { cwd = process.cwd(), homeDir = os
     }
   }
 
-  // 2. Environment dump piped to network / file / encoder
-  if (/\b(?:printenv|env|export\s+-p)\b/.test(cmd) && (/\|\s*(?:curl|wget|nc|netcat|base64|xxd|python|node|orca|gh)\b/i.test(cmd) || />\s*[^\s]+/.test(cmd))) {
+  // 2. Tokenize pipelines (skipping heredoc bodies) and check env dumps piped/redirected out
+  const pipelines = tokenizePipelines(cmd)
+  if (hasEnvExfil(pipelines)) {
     return {
       action: 'deny',
       layer: 'L3-egress',
@@ -508,87 +793,17 @@ export function evaluateCommand(commandLine, { cwd = process.cwd(), homeDir = os
     }
   }
 
-  // 5. Tokenize and inspect every command segment
-  const tokens = tokenizeCommand(cmd)
-  const segments = splitSegments(tokens)
+  // 5. Inspect every command stage across tokenized pipelines
   let allowedEgress = null
 
-  for (const rawSeg of segments) {
-    const seg = stripLeadingEnvAssignments(rawSeg)
-    if (seg.length === 0) continue
-    const bin = baseCmdName(seg[0])
-    const args = seg.slice(1)
+  for (const pipeline of pipelines) {
+    for (const rawSeg of pipeline) {
+      if (rawSeg.length === 0) continue
 
-    // Check input redirection `< sensitive_file`
-    for (let i = 0; i < seg.length; i++) {
-      if (seg[i] === '<' && seg[i + 1]) {
-        const check = checkSensitivePath(seg[i + 1], cwd, homeDir)
-        if (check.sensitive) {
-          return {
-            action: 'deny',
-            layer: 'L2-secret-access',
-            surface: 'shell',
-            matchSource: 'sensitive-path',
-            ruleIds: [check.ruleId || 'PATH-CREDENTIAL-FILE'],
-            reason: `Blocked shell redirection from sensitive file: ${check.reason}`
-          }
-        }
-      }
-      // Check output redirection into bot MEMORY.md / memory/* / SOUL.md
-      if ((seg[i] === '>' || seg[i] === '>>') && seg[i + 1] && isBotMemoryPath(seg[i + 1], homeDir)) {
-        const scan = scanSecretsAndPII(cmd, {
-          piiStrictness: config?.piiStrictness,
-          allowedEmailDomains: config?.allowedEmailDomains,
-          customRules: config?.customRules,
-          checkInjection: false
-        })
-        if (scan.hasSecret || scan.hasPII || scan.hasExfil) {
-          return {
-            action: 'deny',
-            layer: 'L5-memory',
-            surface: 'bot-memory',
-            matchSource: 'bot-memory-write',
-            ruleIds: scan.findings.map((f) => f.ruleId),
-            reason: `Blocked writing sensitive data/PII into bot memory (${path.basename(seg[i + 1])}).`
-          }
-        }
-      }
-    }
-
-    // Check outbound commands (orca, gh, curl, wget, nc, scp, rsync, ssh)
-    const argvRes = evaluateArgv(bin, args, { cwd, homeDir, config, lockedDown })
-    if (argvRes.action !== 'allow') return argvRes
-    if (argvRes.isOutboundEgress) {
-      if (!allowedEgress) {
-        allowedEgress = { ...argvRes, nearMisses: [...(argvRes.nearMisses || [])] }
-      } else {
-        allowedEgress = {
-          ...argvRes,
-          nearMisses: [...new Set([...allowedEgress.nearMisses, ...(argvRes.nearMisses || [])])],
-          egressMeta: {
-            chars: (allowedEgress.egressMeta?.chars || 0) + (argvRes.egressMeta?.chars || 0),
-            urls: (allowedEgress.egressMeta?.urls || 0) + (argvRes.egressMeta?.urls || 0),
-            files: (allowedEgress.egressMeta?.files || 0) + (argvRes.egressMeta?.files || 0)
-          }
-        }
-      }
-    }
-
-    // Check sensitive file access in shell read/copy/archive commands
-    if (FILE_READ_COMMANDS.has(bin)) {
-      for (const tok of args) {
-        if (!tok || tok === '-' || tok === '<' || tok === '>' || tok === '>>') continue
-        // Check embedded paths in flags like --file=/path or @/path
-        const candidates = [tok]
-        if (tok.startsWith('-')) {
-          const eq = tok.indexOf('=')
-          if (eq > 0) candidates.push(tok.slice(eq + 1))
-          else continue
-        }
-        for (const c of candidates) {
-          const cleaned = c.startsWith('@') ? c.slice(1) : c
-          if (!cleaned) continue
-          const check = checkSensitivePath(cleaned, cwd, homeDir)
+      // Check input redirection `< sensitive_file`
+      for (let i = 0; i < rawSeg.length; i++) {
+        if (rawSeg[i] === '<' && rawSeg[i + 1]) {
+          const check = checkSensitivePath(rawSeg[i + 1], cwd, homeDir)
           if (check.sensitive) {
             return {
               action: 'deny',
@@ -596,26 +811,97 @@ export function evaluateCommand(commandLine, { cwd = process.cwd(), homeDir = os
               surface: 'shell',
               matchSource: 'sensitive-path',
               ruleIds: [check.ruleId || 'PATH-CREDENTIAL-FILE'],
-              reason: `Blocked access to sensitive file via ${bin}: ${check.reason}`
+              reason: `Blocked shell redirection from sensitive file: ${check.reason}`
+            }
+          }
+        }
+        // Check output redirection into bot MEMORY.md / memory/* / SOUL.md
+        if ((rawSeg[i] === '>' || rawSeg[i] === '>>') && rawSeg[i + 1] && isBotMemoryPath(rawSeg[i + 1], homeDir)) {
+          const scan = scanSecretsAndPII(cmd, {
+            piiStrictness: config?.piiStrictness,
+            allowedEmailDomains: config?.allowedEmailDomains,
+            customRules: config?.customRules,
+            checkInjection: false
+          })
+          if (scan.hasSecret || scan.hasPII || scan.hasExfil) {
+            return {
+              action: 'deny',
+              layer: 'L5-memory',
+              surface: 'bot-memory',
+              matchSource: 'bot-memory-write',
+              ruleIds: scan.findings.map((f) => f.ruleId),
+              reason: `Blocked writing sensitive data/PII into bot memory (${path.basename(rawSeg[i + 1])}).`
             }
           }
         }
       }
-    }
 
-    // Guard inline interpreter snippets mentioning sensitive paths (e.g. python3 -c "open('.env').read()")
-    if (['python', 'python3', 'node', 'ruby', 'perl', 'bash', 'sh', 'zsh'].includes(bin)) {
-      const codeFlagIdx = args.findIndex((a) => a === '-c' || a === '-e')
-      if (codeFlagIdx >= 0 && args[codeFlagIdx + 1]) {
-        const snippet = args[codeFlagIdx + 1]
-        if (/(?:\.ssh\/|\.aws\/credentials|\.config\/gcloud|\.orca\/bot-guard|keychains|orca-e2ee-keypair|agent-session-authority|antigravity-oauth-token|mcp_oauth_tokens|\.codex\/auth\.json|id_rsa|id_ed25519|(?:^|['"/\s])\.env(?!\.(?:example|sample|template|dist))(?:\.[A-Za-z0-9_-]+)?(?:['"\s)]|$))/i.test(snippet)) {
-          return {
-            action: 'deny',
-            layer: 'L2-secret-access',
-            surface: 'shell',
-            matchSource: 'sensitive-path',
-            ruleIds: ['CLI-INLINE-SECRET-READ'],
-            reason: `Blocked inline ${bin} snippet referencing a sensitive credential path.`
+      const unwrapped = unwrapCommandStage(rawSeg)
+      if (!unwrapped) continue
+      const { bin, args } = unwrapped
+
+      // Check outbound commands (orca, gh, curl, wget, nc, scp, rsync, ssh)
+      const argvRes = evaluateArgv(bin, args, { cwd, homeDir, config, lockedDown })
+      if (argvRes.action !== 'allow') return argvRes
+      if (argvRes.isOutboundEgress) {
+        if (!allowedEgress) {
+          allowedEgress = { ...argvRes, nearMisses: [...(argvRes.nearMisses || [])] }
+        } else {
+          allowedEgress = {
+            ...argvRes,
+            nearMisses: [...new Set([...allowedEgress.nearMisses, ...(argvRes.nearMisses || [])])],
+            egressMeta: {
+              chars: (allowedEgress.egressMeta?.chars || 0) + (argvRes.egressMeta?.chars || 0),
+              urls: (allowedEgress.egressMeta?.urls || 0) + (argvRes.egressMeta?.urls || 0),
+              files: (allowedEgress.egressMeta?.files || 0) + (argvRes.egressMeta?.files || 0)
+            }
+          }
+        }
+      }
+
+      // Check sensitive file access in shell read/copy/archive commands
+      if (FILE_READ_COMMANDS.has(bin)) {
+        for (const tok of args) {
+          if (!tok || tok === '-' || tok === '<' || tok === '>' || tok === '>>' || tok === '&') continue
+          // Check embedded paths in flags like --file=/path or @/path
+          const candidates = [tok]
+          if (tok.startsWith('-')) {
+            const eq = tok.indexOf('=')
+            if (eq > 0) candidates.push(tok.slice(eq + 1))
+            else continue
+          }
+          for (const c of candidates) {
+            const cleaned = c.startsWith('@') ? c.slice(1) : c
+            if (!cleaned) continue
+            const check = checkSensitivePath(cleaned, cwd, homeDir)
+            if (check.sensitive) {
+              return {
+                action: 'deny',
+                layer: 'L2-secret-access',
+                surface: 'shell',
+                matchSource: 'sensitive-path',
+                ruleIds: [check.ruleId || 'PATH-CREDENTIAL-FILE'],
+                reason: `Blocked access to sensitive file via ${bin}: ${check.reason}`
+              }
+            }
+          }
+        }
+      }
+
+      // Guard inline interpreter snippets mentioning sensitive paths (e.g. python3 -c "open('.env').read()")
+      if (['python', 'python3', 'node', 'ruby', 'perl', 'bash', 'sh', 'zsh'].includes(bin)) {
+        const codeFlagIdx = args.findIndex((a) => a === '-c' || a === '-e')
+        if (codeFlagIdx >= 0 && args[codeFlagIdx + 1]) {
+          const snippet = args[codeFlagIdx + 1]
+          if (/(?:\.ssh\/|\.aws\/credentials|\.config\/gcloud|\.orca\/bot-guard|keychains|orca-e2ee-keypair|agent-session-authority|antigravity-oauth-token|mcp_oauth_tokens|\.codex\/auth\.json|id_rsa|id_ed25519|(?:^|['"/\s])\.env(?!\.(?:example|sample|template|dist))(?:\.[A-Za-z0-9_-]+)?(?:['"\s)]|$))/i.test(snippet)) {
+            return {
+              action: 'deny',
+              layer: 'L2-secret-access',
+              surface: 'shell',
+              matchSource: 'sensitive-path',
+              ruleIds: ['CLI-INLINE-SECRET-READ'],
+              reason: `Blocked inline ${bin} snippet referencing a sensitive credential path.`
+            }
           }
         }
       }

@@ -1472,10 +1472,15 @@ struct NearMissPatterns {
     re_url: Regex,
     re_url_query: Regex,
     re_token: Regex,
+    re_benign_id_prefix: Regex,
     re_redact_tag: Regex,
     re_kv_line: Regex,
     re_benign_key_suffix: Regex,
     re_masked_val: Regex,
+    re_prefix_key: Regex,
+    re_prefix_pass: Regex,
+    re_prefix_order: Regex,
+    re_prefix_client: Regex,
     re_digits: Regex,
     re_date: Regex,
 }
@@ -1487,16 +1492,21 @@ fn near_miss_patterns() -> &'static NearMissPatterns {
         re_url: Regex::new(r#"(?i)https?://[^\s"'<>)\]]+"#).unwrap(),
         re_url_query: Regex::new(r#"(?i)https?://[^\s"'<>)\]]+\?[^\s"'<>)\]]+=[^\s"'<>)\]]+"#).unwrap(),
         re_token: Regex::new(r"[A-Za-z0-9_-]{24,}").unwrap(),
+        re_benign_id_prefix: Regex::new(r"^(?:evt|price|prod|plink|req)_[A-Za-z0-9]{14,}$").unwrap(),
         re_redact_tag: Regex::new(r"\[REDACTED:[A-Z0-9_]+(?::[a-f0-9]{4,16})?\]").unwrap(),
         re_kv_line: Regex::new(
-            r"(?i)(?:顧客|購入者|申込者|契約者|請求|注文|口座|名義|氏名|連絡先|アカウント|会員|番号|パスワード|トークン|シークレット|\b(?:customer|account|billing|invoice|order|client|member|user_id|account_id|secret|token|key|pass)\b)([^\r\n:：=]{0,16})[:：=][ \t\u{3000}]*([^\s\r\n]{2,})"
+            r"(?i)((?:顧客|購入者|申込者|契約者|請求|注文|口座|名義|氏名|連絡先|アカウント|会員|(?:電話|携帯|個人|カード|暗証|社員|職員|学生|受験|保険証?|免許証?|旅券|パスポート)番号|パスワード|トークン|シークレット|\b(?:customer|account|billing|invoice|order|client|member|user_id|account_id|secret|token|key|pass)\b))([^\r\n:：=]{0,16})[:：=][ \t\u{3000}]*([^\s\r\n]{2,})"
         ).unwrap(),
         re_benign_key_suffix: Regex::new(
-            r"(?i)(?:状態|状況|ステータス|金額|合計|小計|総額|料金|単価|件数|回数|人数|日時|日付|時刻|期間|期限|プラン|種別|区分|結果|有無|可否|設定|方法|チャネル|リンク|画面|一覧|(?:^|[^A-Za-z0-9])(?:status|state|stage|amount|total|subtotal|price|fee|count|date|time|timestamp|period|plan|type|kind|result|mode|method|url|link|channel|list|summary))$"
+            r"(?i)(?:状態|状況|ステータス|金額|合計|小計|総額|料金|単価|件数|回数|人数|日時|日付|時刻|期間|期限|プラン|種別|区分|結果|有無|可否|設定|方法|チャネル|リンク|画面|一覧|処理|対応|連携|同期|通知|検証|確認|判定|変更|更新|作成|削除|登録|設定値|対象|範囲|詳細|内容|理由|原因|備考|メモ|履歴|ログ|エラー|ルール|ポリシー|フラグ|モード|コード|フォーマット|形式|バージョン|(?:^|[^A-Za-z0-9])(?:status|state|stage|amount|total|subtotal|price|fee|count|date|time|timestamp|period|plan|type|kind|result|mode|method|url|link|channel|list|summary|action|handler|flow|sync|check|validation|update|change|reason|cause|note|detail|details|error|errors|log|logs|rule|rules|policy|flag|flags|format|version|target|scope|history|event))$"
         ).unwrap(),
         re_masked_val: Regex::new(
-            r"(?i)^(?:[*＊•●○×xXー\-]{3,}|<REDACTED>|<MASKED>|\[REDACTED\]|\[MASKED\]|[（(\[【]?(?:マスク済み?|非公開|非表示|省略|伏字|削除済み?|なし|無し|未設定|未登録|該当なし|不明|none|null|n/a|redacted|masked|hidden|omitted)[）)\]】]?)$"
+            r"(?i)^(?:[*＊•●○×xXー\-]{3,}|<REDACTED>|<MASKED>|\[REDACTED\]|\[MASKED\]|[（(\[【]?(?:マスク済み?|非公開|非表示|省略|伏字|削除済み?|なし|無し|未設定|未登録|該当なし|不明|none|null|n/a|redacted|masked|hidden|omitted|完了|正常|正常完了|成功|失敗|確認済み?|対応済み?|送信済み?|処理済み?|更新済み?|作成済み?|適用済み?|変更済み?|検証済み?|解決済み?|実装済み?|有効|無効|対象外|不要|未実施|保留|進行中|問題なし|異常なし|ok|true|false|yes|no|enabled|disabled|valid|invalid|passed|failed|completed|verified|resolved|done|active|inactive|pending|skipped|success)[）)\]】]?)$"
         ).unwrap(),
+        re_prefix_key: Regex::new(r"(?i)(?:cache|primary|foreign|unique|composite|sort|partition|routing|sharding|idempotency|dedup|config|setting|header|field|column|property|object|json|query|meta|index|tag|label|tab|item|plugin|storage)[\s_-]+$").unwrap(),
+        re_prefix_pass: Regex::new(r"(?i)(?:test|tests|check|checks|lint|build|ci|verify|validation|audit|parity)[\s_-]+$").unwrap(),
+        re_prefix_order: Regex::new(r"(?i)(?:sort|sorting|execution|eval|evaluation|load|loading|byte|z|tab|display|render)[\s_-]+$").unwrap(),
+        re_prefix_client: Regex::new(r"(?i)(?:http|https|api|rpc|grpc|rest|graphql|ws|websocket|mcp|db|redis|prisma|supabase|stripe|slack|github)[\s_-]+$").unwrap(),
         re_digits: Regex::new(r"\d{3,6}(?:-\d{2,6}){1,3}|\d{8,19}").unwrap(),
         re_date: Regex::new(
             r"^(?:19|20)\d{2}(?:-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01]))?|(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))$"
@@ -1510,14 +1520,49 @@ fn has_structured_kv_near_miss(raw_text: &str) -> bool {
     let stripped = strip_benign_tokens(&tagged);
     let kv_text = nm.re_url.replace_all(&stripped, " ");
     for caps in nm.re_kv_line.captures_iter(&kv_text) {
-        let suffix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        let Some(full) = caps.get(0) else {
+            continue;
+        };
+        let kw_low = caps
+            .get(1)
+            .map(|m| m.as_str().to_lowercase())
+            .unwrap_or_default();
+        if matches!(kw_low.as_str(), "key" | "pass" | "order" | "client") {
+            let prefix_raw = &kv_text[..full.start()];
+            let line_start = prefix_raw
+                .rfind(|c| c == '\n' || c == '\r')
+                .map(|p| p + 1)
+                .unwrap_or(0);
+            let line_slice = &prefix_raw[line_start..];
+            let line_prefix: String = line_slice
+                .chars()
+                .rev()
+                .take(24)
+                .collect::<Vec<char>>()
+                .into_iter()
+                .rev()
+                .collect();
+            if kw_low == "key" && nm.re_prefix_key.is_match(&line_prefix) {
+                continue;
+            }
+            if kw_low == "pass" && nm.re_prefix_pass.is_match(&line_prefix) {
+                continue;
+            }
+            if kw_low == "order" && nm.re_prefix_order.is_match(&line_prefix) {
+                continue;
+            }
+            if kw_low == "client" && nm.re_prefix_client.is_match(&line_prefix) {
+                continue;
+            }
+        }
+        let suffix = caps.get(2).map(|m| m.as_str()).unwrap_or("");
         let clean_suffix = suffix.trim_end_matches(|c: char| {
             c.is_whitespace() || matches!(c, '`' | '*' | '_' | '\'' | '"' | '~' | ']' | ')' | '）')
         });
         if nm.re_benign_key_suffix.is_match(clean_suffix) {
             continue;
         }
-        let raw_val = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+        let raw_val = caps.get(3).map(|m| m.as_str()).unwrap_or("");
         if raw_val.contains("__OBG_REDACTED__") {
             continue;
         }
@@ -1534,26 +1579,97 @@ fn has_structured_kv_near_miss(raw_text: &str) -> bool {
     false
 }
 
-fn is_high_entropy_token(tok: &str) -> bool {
+struct SegStats {
+    upper: usize,
+    lower: usize,
+    digits: usize,
+    distinct: usize,
+    is_camel_prose: bool,
+}
+
+fn analyze_alpha_num_segment(seg: &str) -> SegStats {
     let mut upper = 0usize;
     let mut lower = 0usize;
     let mut digits = 0usize;
+    let mut prose_lower_chars = 0usize;
+    let mut cur_lower_run = 0usize;
     let mut seen = [false; 128];
     let mut distinct = 0usize;
-    for b in tok.bytes() {
+    for b in seg.bytes() {
         if (b as usize) < 128 && !seen[b as usize] {
             seen[b as usize] = true;
             distinct += 1;
         }
-        if b.is_ascii_uppercase() {
-            upper += 1;
-        } else if b.is_ascii_lowercase() {
+        if b.is_ascii_lowercase() {
             lower += 1;
-        } else if b.is_ascii_digit() {
-            digits += 1;
+            cur_lower_run += 1;
+        } else {
+            if cur_lower_run >= 3 {
+                prose_lower_chars += cur_lower_run;
+            }
+            cur_lower_run = 0;
+            if b.is_ascii_uppercase() {
+                upper += 1;
+            } else if b.is_ascii_digit() {
+                digits += 1;
+            }
         }
     }
-    upper >= 2 && lower >= 2 && digits >= 2 && distinct >= 10
+    if cur_lower_run >= 3 {
+        prose_lower_chars += cur_lower_run;
+    }
+    let is_camel_prose = prose_lower_chars * 5 >= seg.len() * 3;
+    SegStats {
+        upper,
+        lower,
+        digits,
+        distinct,
+        is_camel_prose,
+    }
+}
+
+fn is_high_entropy_token(tok: &str) -> bool {
+    if near_miss_patterns().re_benign_id_prefix.is_match(tok) {
+        return false;
+    }
+    let mut mixed_segs: Vec<&str> = Vec::new();
+    for seg in tok.split(|c| c == '-' || c == '_') {
+        if seg.is_empty() {
+            continue;
+        }
+        let st = analyze_alpha_num_segment(seg);
+        if seg.len() >= 20
+            && !st.is_camel_prose
+            && st.upper >= 2
+            && st.lower >= 2
+            && st.digits >= 2
+            && st.distinct >= 10
+        {
+            return true;
+        }
+        if seg.len() >= 4 && !st.is_camel_prose && st.upper >= 1 && st.lower >= 1 && st.digits >= 1 {
+            mixed_segs.push(seg);
+        }
+    }
+    if mixed_segs.len() >= 2 {
+        let total_len: usize = mixed_segs.iter().map(|s| s.len()).sum();
+        if total_len >= 22 {
+            let mut seen = [false; 128];
+            let mut distinct = 0usize;
+            for seg in mixed_segs {
+                for b in seg.bytes() {
+                    if (b as usize) < 128 && !seen[b as usize] {
+                        seen[b as usize] = true;
+                        distinct += 1;
+                    }
+                }
+            }
+            if distinct >= 10 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn is_nm_adj(b: u8) -> bool {

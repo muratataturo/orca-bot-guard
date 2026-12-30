@@ -2,6 +2,17 @@
 
 All notable changes to `orca-bot-guard` will be documented in this file.
 
+## [0.5.3] - 2026-12-30
+
+### Fixed
+- **Tokenized pipeline/heredoc `CLI-ENV-EXFIL` detection & `env` unwrapping (JS & Rust parity)**:
+  - Replaced raw-string regex matching for `CLI-ENV-EXFIL` with `tokenizePipelines` / `tokenize_pipelines` (skipping heredoc bodies) and `unwrapCommandStage` / `unwrap_command_stage`.
+  - Eliminates false positives on heredocs mentioning `env`/`.env`, JS arrow functions (`x => process.env.NODE_ENV`), stderr redirections (`2>/dev/null`, `2>&1`), `export VAR=val`, and `env VAR=val <subcommand> > file`, while preserving blocks on `printenv | curl`, `env | base64`, `export -p > file`, `export > file`, `/usr/bin/env -0 > file`, `FOO=1 env | orca ...`, and unwrapped `env FOO=1 cat .env`.
+- **`inspectNearMisses` precision tuning & Orca routing handle filtering (JS & Rust parity)**:
+  - Filtered internal Orca routing handles (`--id`, `--for`, `--chat`, `--run`, `--from`, `--thread-id`, `--task-id`, `--dispatch-id`, `--retry-request`, `--environment`, `--on`, `--on-client`, `--thread-ts`, `orca orchestration --to`, and `orca bot item comment <id>`) from `nearMisses` evaluation only (raw security scanning and `egressMeta` remain unfiltered).
+  - Refined `NM-HIGH-ENTROPY-TOKEN` to ignore public Stripe event/catalog IDs (`evt_`, `price_`, `prod_`, `plink_`, `req_`), camelCase prose identifiers, and non-random hyphen/underscore rule/PR labels while retaining recall on contiguous and multi-segment Base64URL random tokens.
+  - Refined `NM-STRUCTURED-KV-LINE` to require specific sensitive number nouns (`電話番号`, `個人番号`, etc.), ignore technical prefixes (`cache key:`, `test pass:`, `sort order:`, `http client:`), expand benign operational report suffixes (`処理`, `変更`, `連携`, etc.), and skip completion/boolean status values (`正常完了`, `完了`, `有効`, etc.).
+
 ## [0.5.2] - 2026-12-29
 
 ### Fixed

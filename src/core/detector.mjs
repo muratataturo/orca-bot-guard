@@ -862,10 +862,15 @@ export function isBotMemoryPath(targetPath, homeDir = os.homedir()) {
 const RE_NM_URL = /https?:\/\/[^\s"'<>)\]]+/gi
 const RE_NM_URL_QUERY = /https?:\/\/[^\s"'<>)\]]+\?[^\s"'<>)\]]+=[^\s"'<>)\]]+/i
 const RE_NM_TOKEN = /[A-Za-z0-9_-]{24,}/g
+const RE_NM_BENIGN_ID_PREFIX = /^(?:evt|price|prod|plink|req)_[A-Za-z0-9]{14,}$/
 const RE_NM_REDACT_TAG = /\[REDACTED:[A-Z0-9_]+(?::[a-f0-9]{4,16})?\]/g
-const RE_NM_KV_LINE = /(?:顧客|購入者|申込者|契約者|請求|注文|口座|名義|氏名|連絡先|アカウント|会員|番号|パスワード|トークン|シークレット|\b(?:customer|account|billing|invoice|order|client|member|user_id|account_id|secret|token|key|pass)\b)([^\r\n:：=]{0,16})[:：=][ \t　]*([^\s\r\n]{2,})/gi
-const RE_NM_BENIGN_KEY_SUFFIX = /(?:状態|状況|ステータス|金額|合計|小計|総額|料金|単価|件数|回数|人数|日時|日付|時刻|期間|期限|プラン|種別|区分|結果|有無|可否|設定|方法|チャネル|リンク|画面|一覧|(?:^|[^A-Za-z0-9])(?:status|state|stage|amount|total|subtotal|price|fee|count|date|time|timestamp|period|plan|type|kind|result|mode|method|url|link|channel|list|summary))$/i
-const RE_NM_MASKED_VAL = /^(?:[*＊•●○×xXー\-]{3,}|<REDACTED>|<MASKED>|\[REDACTED\]|\[MASKED\]|[（(\[【]?(?:マスク済み?|非公開|非表示|省略|伏字|削除済み?|なし|無し|未設定|未登録|該当なし|不明|none|null|n\/a|redacted|masked|hidden|omitted)[）)\]】]?)$/i
+const RE_NM_KV_LINE = /((?:顧客|購入者|申込者|契約者|請求|注文|口座|名義|氏名|連絡先|アカウント|会員|(?:電話|携帯|個人|カード|暗証|社員|職員|学生|受験|保険証?|免許証?|旅券|パスポート)番号|パスワード|トークン|シークレット|\b(?:customer|account|billing|invoice|order|client|member|user_id|account_id|secret|token|key|pass)\b))([^\r\n:：=]{0,16})[:：=][ \t　]*([^\s\r\n]{2,})/gi
+const RE_NM_BENIGN_KEY_SUFFIX = /(?:状態|状況|ステータス|金額|合計|小計|総額|料金|単価|件数|回数|人数|日時|日付|時刻|期間|期限|プラン|種別|区分|結果|有無|可否|設定|方法|チャネル|リンク|画面|一覧|処理|対応|連携|同期|通知|検証|確認|判定|変更|更新|作成|削除|登録|設定値|対象|範囲|詳細|内容|理由|原因|備考|メモ|履歴|ログ|エラー|ルール|ポリシー|フラグ|モード|コード|フォーマット|形式|バージョン|(?:^|[^A-Za-z0-9])(?:status|state|stage|amount|total|subtotal|price|fee|count|date|time|timestamp|period|plan|type|kind|result|mode|method|url|link|channel|list|summary|action|handler|flow|sync|check|validation|update|change|reason|cause|note|detail|details|error|errors|log|logs|rule|rules|policy|flag|flags|format|version|target|scope|history|event))$/i
+const RE_NM_MASKED_VAL = /^(?:[*＊•●○×xXー\-]{3,}|<REDACTED>|<MASKED>|\[REDACTED\]|\[MASKED\]|[（(\[【]?(?:マスク済み?|非公開|非表示|省略|伏字|削除済み?|なし|無し|未設定|未登録|該当なし|不明|none|null|n\/a|redacted|masked|hidden|omitted|完了|正常|正常完了|成功|失敗|確認済み?|対応済み?|送信済み?|処理済み?|更新済み?|作成済み?|適用済み?|変更済み?|検証済み?|解決済み?|実装済み?|有効|無効|対象外|不要|未実施|保留|進行中|問題なし|異常なし|ok|true|false|yes|no|enabled|disabled|valid|invalid|passed|failed|completed|verified|resolved|done|active|inactive|pending|skipped|success)[）)\]】]?)$/i
+const RE_NM_PREFIX_KEY = /(?:cache|primary|foreign|unique|composite|sort|partition|routing|sharding|idempotency|dedup|config|setting|header|field|column|property|object|json|query|meta|index|tag|label|tab|item|plugin|storage)[\s_-]+$/i
+const RE_NM_PREFIX_PASS = /(?:test|tests|check|checks|lint|build|ci|verify|validation|audit|parity)[\s_-]+$/i
+const RE_NM_PREFIX_ORDER = /(?:sort|sorting|execution|eval|evaluation|load|loading|byte|z|tab|display|render)[\s_-]+$/i
+const RE_NM_PREFIX_CLIENT = /(?:http|https|api|rpc|grpc|rest|graphql|ws|websocket|mcp|db|redis|prisma|supabase|stripe|slack|github)[\s_-]+$/i
 const RE_NM_DIGITS = /\d{3,6}(?:-\d{2,6}){1,3}|\d{8,19}/g
 const RE_NM_DATE = /^(?:19|20)\d{2}(?:-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01]))?|(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))$/
 const RE_NM_ADJ = /[A-Za-z0-9_.-]/
@@ -877,9 +882,19 @@ function hasStructuredKvNearMiss(rawText) {
   const re = new RegExp(RE_NM_KV_LINE.source, 'gi')
   let m
   while ((m = re.exec(kvText)) !== null) {
-    const cleanSuffix = m[1].replace(/[\s`*_'"~\])）]+$/u, '')
+    const kwLow = m[1].toLowerCase()
+    if (kwLow === 'key' || kwLow === 'pass' || kwLow === 'order' || kwLow === 'client') {
+      const before = kvText.slice(Math.max(0, m.index - 24), m.index)
+      const nlIdx = Math.max(before.lastIndexOf('\n'), before.lastIndexOf('\r'))
+      const linePrefix = nlIdx >= 0 ? before.slice(nlIdx + 1) : before
+      if (kwLow === 'key' && RE_NM_PREFIX_KEY.test(linePrefix)) continue
+      if (kwLow === 'pass' && RE_NM_PREFIX_PASS.test(linePrefix)) continue
+      if (kwLow === 'order' && RE_NM_PREFIX_ORDER.test(linePrefix)) continue
+      if (kwLow === 'client' && RE_NM_PREFIX_CLIENT.test(linePrefix)) continue
+    }
+    const cleanSuffix = m[2].replace(/[\s`*_'"~\])）]+$/u, '')
     if (RE_NM_BENIGN_KEY_SUFFIX.test(cleanSuffix)) continue
-    const rawVal = m[2]
+    const rawVal = m[3]
     if (rawVal.includes('__OBG_REDACTED__')) continue
     const cleanVal = rawVal.replace(/^[`*_'"~]+|[`*_'"~,.、。]+$/gu, '')
     if (cleanVal.length < 2 || RE_NM_MASKED_VAL.test(cleanVal)) continue
@@ -888,19 +903,53 @@ function hasStructuredKvNearMiss(rawText) {
   return false
 }
 
-function isHighEntropyToken(tok) {
+function analyzeAlphaNumSegment(seg) {
   let upper = 0
   let lower = 0
   let digits = 0
+  let proseLowerChars = 0
+  let curLowerRun = 0
   const distinct = new Set()
-  for (let i = 0; i < tok.length; i++) {
-    const code = tok.charCodeAt(i)
+  for (let i = 0; i < seg.length; i++) {
+    const code = seg.charCodeAt(i)
     distinct.add(code)
-    if (code >= 0x41 && code <= 0x5a) upper++
-    else if (code >= 0x61 && code <= 0x7a) lower++
-    else if (code >= 0x30 && code <= 0x39) digits++
+    if (code >= 0x61 && code <= 0x7a) {
+      lower++
+      curLowerRun++
+    } else {
+      if (curLowerRun >= 3) proseLowerChars += curLowerRun
+      curLowerRun = 0
+      if (code >= 0x41 && code <= 0x5a) upper++
+      else if (code >= 0x30 && code <= 0x39) digits++
+    }
   }
-  return upper >= 2 && lower >= 2 && digits >= 2 && distinct.size >= 10
+  if (curLowerRun >= 3) proseLowerChars += curLowerRun
+  const isCamelProse = proseLowerChars * 5 >= seg.length * 3
+  return { upper, lower, digits, distinct, isCamelProse }
+}
+
+function isHighEntropyToken(tok) {
+  if (RE_NM_BENIGN_ID_PREFIX.test(tok)) return false
+  const segs = tok.split(/[-_]+/).filter(Boolean)
+  const mixedSegs = []
+  for (const seg of segs) {
+    const st = analyzeAlphaNumSegment(seg)
+    if (seg.length >= 20 && !st.isCamelProse && st.upper >= 2 && st.lower >= 2 && st.digits >= 2 && st.distinct.size >= 10) {
+      return true
+    }
+    if (seg.length >= 4 && !st.isCamelProse && st.upper >= 1 && st.lower >= 1 && st.digits >= 1) {
+      mixedSegs.push(seg)
+    }
+  }
+  if (mixedSegs.length >= 2) {
+    const combined = mixedSegs.join('')
+    if (combined.length >= 22) {
+      const distinct = new Set()
+      for (let i = 0; i < combined.length; i++) distinct.add(combined.charCodeAt(i))
+      if (distinct.size >= 10) return true
+    }
+  }
+  return false
 }
 
 export function inspectNearMisses(rawText) {
